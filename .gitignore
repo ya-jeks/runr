@@ -1,0 +1,9 @@
+/target
+/.claude
+/.claude-memory-compiler
+.output.txt
+/bdd_*
+.DS_Store
+*.profraw
+/coverage
+/relative-timer-logs

@@ -1,0 +1,276 @@
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+
+use crate::http::controllers::action_runner::ActionRunner;
+use crate::http::controllers::normalize_name;
+use crate::http::dto::{
+    ActionAck, ApiError, ApiResult, DisableTimerOptions, EnableTimerOptions, TimerRunRecordDto,
+    TimerStatusDto, UnitKind, UnitName,
+};
+use crate::repository::{TimerRuntimeState, UnitRepository};
+
+/// Controller for managing timers
+#[derive(Clone)]
+pub struct TimersController {
+    repo: Arc<dyn UnitRepository>,
+    action_runner: ActionRunner,
+}
+
+impl TimersController {
+    pub fn new(repo: Arc<dyn UnitRepository>, action_runner: ActionRunner) -> Self {
+        Self {
+            repo,
+            action_runner,
+        }
+    }
+
+    fn map_timer_status(
+        name: String,
+        state: TimerRuntimeState,
+        next_run: Option<DateTime<Utc>>,
+        last_run: Option<DateTime<Utc>>,
+        target_service: String,
+    ) -> TimerStatusDto {
+        TimerStatusDto {
+            name,
+            state,
+            next_run,
+            last_run,
+            target_service,
+            enabled: None,
+        }
+    }
+
+    pub async fn list_timers(&self) -> ApiResult<Vec<UnitName>> {
+        self.repo.list_timers().await.map_err(ApiError::internal)
+    }
+
+    pub async fn timer_status(&self, name: &str, now: DateTime<Utc>) -> ApiResult<TimerStatusDto> {
+        let name = normalize_name(name, ".timer");
+        let state = self
+            .repo
+            .timer_state(&name)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::NotFound {
+                kind: UnitKind::Timer,
+                name: name.to_string(),
+            })?;
+        let next = self
+            .repo
+            .next_timer_run(&name, now)
+            .await
+            .map_err(ApiError::internal)?;
+        let target = self
+            .repo
+            .timer_target_service(&name)
+            .await
+            .map_err(ApiError::internal)?
+            .unwrap_or_else(|| format!("{}.service", name));
+        let history = self
+            .repo
+            .get_timer_history(&name)
+            .await
+            .map_err(ApiError::internal)?;
+        let last_run = history.last().map(|r| r.fired_at);
+        Ok(Self::map_timer_status(
+            name.to_string(),
+            state,
+            next,
+            last_run,
+            target,
+        ))
+    }
+
+    pub async fn list_timer_statuses(&self, now: DateTime<Utc>) -> ApiResult<Vec<TimerStatusDto>> {
+        let list = self
+            .repo
+            .list_timer_statuses(now)
+            .await
+            .map_err(ApiError::internal)?;
+        Ok(list
+            .into_iter()
+            .map(|t| {
+                Self::map_timer_status(t.name, t.state, t.next_run, t.last_run, t.target_service)
+            })
+            .collect())
+    }
+
+    pub async fn start_timer(&self, name: &str) -> ApiResult<ActionAck> {
+        let name = normalize_name(name, ".timer");
+        let repo = self.repo.clone();
+        self.action_runner
+            .run("start_timer enqueued", move || async move {
+                repo.start_timer(&name).await
+            })
+            .await
+    }
+
+    pub async fn stop_timer(&self, name: &str) -> ApiResult<ActionAck> {
+        let name = normalize_name(name, ".timer");
+        let repo = self.repo.clone();
+        self.action_runner
+            .run("stop_timer enqueued", move || async move {
+                repo.stop_timer(&name).await
+            })
+            .await
+    }
+
+    pub async fn enable_timer(&self, name: &str, opts: EnableTimerOptions) -> ApiResult<ActionAck> {
+        let name = normalize_name(name, ".timer");
+        let repo = self.repo.clone();
+        self.action_runner
+            .run("enable enqueued", move || async move {
+                if opts.now {
+                    repo.start_timer(&name).await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn disable_timer(
+        &self,
+        name: &str,
+        opts: DisableTimerOptions,
+    ) -> ApiResult<ActionAck> {
+        let name = normalize_name(name, ".timer");
+        let repo = self.repo.clone();
+        self.action_runner
+            .run("disable enqueued", move || async move {
+                if opts.now {
+                    repo.stop_timer(&name).await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn timer_history(&self, name: &str) -> ApiResult<Vec<TimerRunRecordDto>> {
+        let name = normalize_name(name, ".timer");
+        let history = self
+            .repo
+            .get_timer_history(&name)
+            .await
+            .map_err(ApiError::internal)?;
+        Ok(history
+            .into_iter()
+            .map(|r| TimerRunRecordDto {
+                timer_name: r.timer_name,
+                service_name: r.service_name,
+                fired_at: r.fired_at,
+                success: r.success,
+                error: r.error,
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::cgroup::Cgroup;
+    use crate::config::service::Service;
+    use crate::config::timer::Timer;
+    use crate::http::controllers::action_runner::ActionRegistry;
+    use crate::orchestration::TimeProvider;
+    use crate::repository::{ServiceStartPromise, TimerStatus};
+    use async_trait::async_trait;
+
+    #[derive(Clone)]
+    struct DummyRepo;
+
+    #[async_trait]
+    impl UnitRepository for DummyRepo {
+        async fn refresh(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_services(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn get_service(&self, _name: &str) -> anyhow::Result<Option<Service>> {
+            Ok(None)
+        }
+        async fn list_timers(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec!["backup".into()])
+        }
+        async fn get_timer(&self, _name: &str) -> anyhow::Result<Option<Timer>> {
+            Ok(None)
+        }
+        async fn timer_target_service(&self, _timer_name: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some("backup.service".into()))
+        }
+        async fn timer_state(
+            &self,
+            _timer_name: &str,
+        ) -> anyhow::Result<Option<TimerRuntimeState>> {
+            Ok(Some(TimerRuntimeState::Started))
+        }
+        async fn start_timer(&self, _timer_name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn stop_timer(&self, _timer_name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn next_timer_run(
+            &self,
+            _timer_name: &str,
+            _now: DateTime<Utc>,
+        ) -> anyhow::Result<Option<DateTime<Utc>>> {
+            Ok(None)
+        }
+        async fn promises(&self, _now: DateTime<Utc>) -> anyhow::Result<Vec<ServiceStartPromise>> {
+            Ok(vec![])
+        }
+        async fn list_timer_statuses(
+            &self,
+            _now: DateTime<Utc>,
+        ) -> anyhow::Result<Vec<TimerStatus>> {
+            Ok(vec![])
+        }
+        async fn list_cgroups(&self) -> anyhow::Result<Vec<(String, Cgroup)>> {
+            Ok(vec![])
+        }
+        async fn get_unit_config(&self, _name: &str) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Clone)]
+    struct FixedTime;
+    impl TimeProvider for FixedTime {
+        fn now_utc(&self) -> DateTime<Utc> {
+            Utc::now()
+        }
+        fn started_at(&self) -> DateTime<Utc> {
+            Utc::now()
+        }
+    }
+
+    #[tokio::test]
+    async fn should_list_timers() {
+        let repo: Arc<dyn UnitRepository> = Arc::new(DummyRepo);
+        let time = Arc::new(FixedTime);
+        let runner = ActionRunner::new(ActionRegistry::new(), time);
+        let controller = TimersController::new(repo, runner);
+
+        let timers = controller.list_timers().await.unwrap();
+        assert_eq!(timers, vec!["backup"]);
+    }
+
+    #[tokio::test]
+    async fn should_get_timer_status() {
+        let repo: Arc<dyn UnitRepository> = Arc::new(DummyRepo);
+        let time = Arc::new(FixedTime);
+        let runner = ActionRunner::new(ActionRegistry::new(), time.clone());
+        let controller = TimersController::new(repo, runner);
+
+        let status = controller
+            .timer_status("backup", time.now_utc())
+            .await
+            .unwrap();
+        assert_eq!(status.name, "backup");
+        assert_eq!(status.state, TimerRuntimeState::Started);
+    }
+}
