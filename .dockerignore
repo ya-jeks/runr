@@ -1,0 +1,6 @@
+target
+!target/release/runr
+.git
+.idea
+.vscode
+*.bak
