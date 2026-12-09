@@ -1,9 +1,10 @@
 use anyhow::Result;
 use runr::http::dto::{DisableTimerOptions, EnableTimerOptions};
 use runr::http_client::RunrClient;
+use runr::repository::TimerRunOutcome;
 
 use crate::cli::output::table::print_table;
-use crate::cli::output::{COLOR_GREEN, COLOR_RED, colorize, normalize_unit_name};
+use crate::cli::output::{COLOR_GREEN, COLOR_RED, COLOR_YELLOW, colorize, normalize_unit_name};
 
 /// Handle timer history command.
 pub async fn handle_timer_history(
@@ -23,10 +24,15 @@ pub async fn handle_timer_history(
     let mut rows = Vec::new();
 
     for record in history {
-        let status = if record.success {
-            colorize("SUCCESS", COLOR_GREEN)
-        } else {
-            colorize("FAILED", COLOR_RED)
+        let status = match record.outcome {
+            Some(TimerRunOutcome::Started) => colorize("SUCCESS", COLOR_GREEN),
+            // The service was still running from its previous start: the timer
+            // had nothing to start.
+            Some(TimerRunOutcome::Skipped) => colorize("SKIPPED", COLOR_YELLOW),
+            Some(TimerRunOutcome::Failed) => colorize("FAILED", COLOR_RED),
+            // An older supervisor does not tell: a start without error.
+            None if record.success => colorize("SUCCESS", COLOR_GREEN),
+            None => colorize("FAILED", COLOR_RED),
         };
         let error = record.error.unwrap_or_default();
         let error = if error.is_empty() {

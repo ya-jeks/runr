@@ -3,7 +3,8 @@ Feature: OnUnitInactiveSec Timer Trigger
 
   OnUnitInactiveSec triggers a timer after a specified duration since the target service stopped.
   It must be used together with OnStartupSec (first start via OnStartupSec, subsequent via OnUnitInactiveSec).
-  Target service must have Type=oneshot and Restart=no.
+  Target service must be Type=oneshot (its Restart policy is irrelevant:
+  oneshots are never restarted automatically).
 
   Scenario: Timer with OnCalendar + OnUnitInactiveSec should fail to parse
     Given a running supervisor
@@ -13,7 +14,7 @@ Feature: OnUnitInactiveSec Timer Trigger
       OnCalendar=*-*-* *:*:0/5
       OnUnitInactiveSec=10s
       """
-    And I trigger a units refresh
+    And I trigger a units refresh ignoring config errors
     Then the timer "invalid-combo" should not be loaded
 
   Scenario: Timer with only OnUnitInactiveSec should fail to parse
@@ -23,7 +24,7 @@ Feature: OnUnitInactiveSec Timer Trigger
       [Timer]
       OnUnitInactiveSec=10s
       """
-    And I trigger a units refresh
+    And I trigger a units refresh ignoring config errors
     Then the timer "only-inactive" should not be loaded
 
   Scenario: OnUnitInactiveSec with Type=simple service should not load
@@ -42,10 +43,12 @@ Feature: OnUnitInactiveSec Timer Trigger
       OnStartupSec=1s
       OnUnitInactiveSec=2s
       """
-    And I trigger a units refresh
+    And I trigger a units refresh ignoring config errors
     Then the timer "simple-svc" should not be loaded
 
-  Scenario: OnUnitInactiveSec with Restart=always service should not load
+  Scenario: OnUnitInactiveSec target oneshot may have any Restart policy
+    # The restart policy is irrelevant for Type=oneshot (oneshots are never
+    # restarted automatically), so it must not make the timer invalid.
     Given a running supervisor
     When I add a service file "restart-svc.service" with:
       """
@@ -62,8 +65,7 @@ Feature: OnUnitInactiveSec Timer Trigger
       OnUnitInactiveSec=2s
       """
     And I trigger a units refresh
-    Then the timer "restart-svc" should not be loaded
-
+    Then the timer "restart-svc" should be loaded
   Scenario: OnUnitInactiveSec does not trigger before OnStartupSec fires
     Given a running supervisor
     When I delete the artifact "/tmp/runr_inactive_order"
@@ -362,7 +364,7 @@ Feature: OnUnitInactiveSec Timer Trigger
   # Group 5: Additional Negative Scenarios
   # ============================================
 
-  Scenario: OnUnitInactiveSec with Restart=on-failure service should not load
+  Scenario: OnUnitInactiveSec target oneshot with Restart=on-failure is loaded
     Given a running supervisor
     When I add a service file "onfailure-svc.service" with:
       """
@@ -379,4 +381,4 @@ Feature: OnUnitInactiveSec Timer Trigger
       OnUnitInactiveSec=2s
       """
     And I trigger a units refresh
-    Then the timer "onfailure-svc" should not be loaded
+    Then the timer "onfailure-svc" should be loaded

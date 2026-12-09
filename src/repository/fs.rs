@@ -1,13 +1,16 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::common::env::get_log_dir;
+use crate::common::fs_utils::replace_file;
 use crate::common::ini_utils::set_ini_field;
+use crate::common::unit_name::{unit_file_stem, validate_unit_file_name};
 use crate::config::cgroup::Cgroup;
 use crate::config::service::Service;
 use crate::config::timer::Timer;
@@ -16,9 +19,61 @@ use crate::orchestration::time::{SystemTimeProvider, TimeProvider};
 use super::DefaultNextRunCalculator;
 use super::common::{generate_promises, resolve_timer_target};
 use super::{
-    NextRunCalculator, RandomSource, RealRandomSource, ServiceStartPromise, TimerRunRecord,
-    TimerRuntimeState, TimerStatus, UnitName, UnitRepository, UnitSnapshot, compute_next_run,
+    NextRunCalculator, RandomSource, RealRandomSource, ServiceStartPromise, TimerRunOutcome,
+    TimerRunRecord, TimerRuntimeState, TimerStatus, UnitLoadError, UnitName, UnitRepository,
+    UnitSnapshot, compute_next_run,
 };
+
+/// Reads one unit file and parses it. The error always names the reason.
+async fn load_unit_file<T, E>(
+    path: &Path,
+    what: &'static str,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Result<T, String>
+where
+    E: std::fmt::Display,
+{
+    let content = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|e| format!("failed to read {what} file: {e}"))?;
+    parse(&content).map_err(|e| format!("failed to parse {what}: {e}"))
+}
+
+/// Keeps the last valid configuration of a unit whose file is now broken and
+/// reports the problem. Returns the kept configuration, if there is one.
+fn keep_or_report<T: Clone>(
+    previous: &BTreeMap<String, T>,
+    name: &str,
+    path: &Path,
+    kind: &'static str,
+    error: String,
+    load_errors: &mut Vec<UnitLoadError>,
+) -> Option<T> {
+    let previous_cfg = previous.get(name).cloned();
+    if previous_cfg.is_some() {
+        warn!(
+            unit = %name,
+            path = %path.display(),
+            error = %error,
+            "unit file is invalid; keeping the last loaded configuration"
+        );
+    } else {
+        error!(
+            unit = %name,
+            path = %path.display(),
+            error = %error,
+            "unit file is invalid and was not loaded"
+        );
+    }
+    load_errors.push(UnitLoadError {
+        name: name.to_string(),
+        kind,
+        path: path.to_path_buf(),
+        error,
+        previous_kept: previous_cfg.is_some(),
+    });
+    previous_cfg
+}
 
 /// Filesystem-backed `UnitRepository` (MVP):
 /// - `root` directory contains `.service` and `.timer` files (no subdirectories)
@@ -28,6 +83,10 @@ pub struct FsUnitRepository {
     root: PathBuf,
     history_root: PathBuf,
     inner: Arc<RwLock<UnitSnapshot>>, // current snapshot
+    /// Unit files that could not be loaded by the last refresh.
+    load_errors: Arc<RwLock<Vec<UnitLoadError>>>,
+    /// Serializes the read-modify-write of unit files (`enable`/`disable`).
+    unit_write_lock: Arc<tokio::sync::Mutex<()>>,
     calc: Arc<dyn NextRunCalculator>,
     rng: Arc<dyn RandomSource>,
     time: Arc<dyn TimeProvider>,
@@ -41,6 +100,8 @@ impl FsUnitRepository {
             root: root.as_ref().to_path_buf(),
             history_root,
             inner: Arc::new(RwLock::new(UnitSnapshot::default())),
+            load_errors: Arc::new(RwLock::new(Vec::new())),
+            unit_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             calc: Arc::new(DefaultNextRunCalculator),
             rng: Arc::new(RealRandomSource),
             time: Arc::new(SystemTimeProvider::new()),
@@ -60,6 +121,8 @@ impl FsUnitRepository {
             root,
             history_root,
             inner: Arc::new(RwLock::new(UnitSnapshot::default())),
+            load_errors: Arc::new(RwLock::new(Vec::new())),
+            unit_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             calc: Arc::new(DefaultNextRunCalculator),
             rng: Arc::new(RealRandomSource),
             time: Arc::new(SystemTimeProvider::new()),
@@ -77,6 +140,8 @@ impl FsUnitRepository {
             root: root.as_ref().to_path_buf(),
             history_root,
             inner: Arc::new(RwLock::new(UnitSnapshot::default())),
+            load_errors: Arc::new(RwLock::new(Vec::new())),
+            unit_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             calc: Arc::new(DefaultNextRunCalculator),
             rng: Arc::new(RealRandomSource),
             time,
@@ -91,6 +156,8 @@ impl FsUnitRepository {
             root: root.as_ref().to_path_buf(),
             history_root,
             inner: Arc::new(RwLock::new(UnitSnapshot::default())),
+            load_errors: Arc::new(RwLock::new(Vec::new())),
+            unit_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             calc: Arc::new(DefaultNextRunCalculator),
             rng,
             time: Arc::new(SystemTimeProvider::new()),
@@ -98,8 +165,16 @@ impl FsUnitRepository {
     }
 
     /// Full rescan of `root` and atomic snapshot update.
+    ///
+    /// A unit file that cannot be read or parsed does not make its unit
+    /// disappear: the last successfully loaded configuration stays in effect and
+    /// the problem is reported through [`UnitRepository::load_errors`]. A typo in
+    /// the file of a running service must not stop it on the next reload.
     pub async fn refresh(&self) -> Result<()> {
         let mut snapshot = UnitSnapshot::default();
+        let mut load_errors: Vec<UnitLoadError> = Vec::new();
+        // One consistent copy of the previous state (configurations and runtime flags).
+        let previous = self.inner.read().await.clone();
 
         let mut rd = tokio::fs::read_dir(&self.root)
             .await
@@ -120,54 +195,45 @@ impl FsUnitRepository {
                 continue;
             }
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string);
             match ext {
                 "service" => {
-                    let name = match path.file_stem().and_then(|s| s.to_str()) {
-                        Some(n) => n.to_string(),
-                        None => {
-                            skipped += 1;
-                            warn!(path=%path.display().to_string(), "skip service: bad filename");
-                            continue;
-                        }
+                    let Some(name) = name else {
+                        skipped += 1;
+                        warn!(path=%path.display().to_string(), "skip service: bad filename");
+                        continue;
                     };
-                    let content = match tokio::fs::read_to_string(&path).await {
-                        Ok(c) => c,
-                        Err(e) => {
-                            skipped += 1;
-                            warn!(error=%e, path=%path.display().to_string(), "failed to read service file");
-                            continue;
-                        }
-                    };
-                    match Service::parse_from_str(&content) {
+                    match load_unit_file(&path, "service", Service::parse_from_str).await {
                         Ok(svc) => {
                             info!(name=%name, path=%path.display().to_string(), "loaded service");
                             snapshot.services.insert(name, svc);
                             svc_cnt += 1;
                         }
-                        Err(e) => {
+                        Err(error) => {
                             skipped += 1;
-                            warn!(error=%e, path=%path.display().to_string(), "failed to parse service");
+                            if let Some(previous_cfg) = keep_or_report(
+                                &previous.services,
+                                &name,
+                                &path,
+                                "service",
+                                error,
+                                &mut load_errors,
+                            ) {
+                                snapshot.services.insert(name, previous_cfg);
+                            }
                         }
                     }
                 }
                 "timer" => {
-                    let name = match path.file_stem().and_then(|s| s.to_str()) {
-                        Some(n) => n.to_string(),
-                        None => {
-                            skipped += 1;
-                            warn!(path=%path.display().to_string(), "skip timer: bad filename");
-                            continue;
-                        }
+                    let Some(name) = name else {
+                        skipped += 1;
+                        warn!(path=%path.display().to_string(), "skip timer: bad filename");
+                        continue;
                     };
-                    let content = match tokio::fs::read_to_string(&path).await {
-                        Ok(c) => c,
-                        Err(e) => {
-                            skipped += 1;
-                            warn!(error=%e, path=%path.display().to_string(), "failed to read timer file");
-                            continue;
-                        }
-                    };
-                    match Timer::parse_from_str(&content) {
+                    match load_unit_file(&path, "timer", Timer::parse_from_str).await {
                         Ok(tmr) => {
                             // Store timer temporarily for validation after all units are loaded
                             let target = tmr.timer.unit.clone().unwrap_or_else(|| name.clone());
@@ -175,10 +241,7 @@ impl FsUnitRepository {
                             snapshot.timer_target.insert(name.clone(), target);
 
                             // Preserve existing state if present, otherwise default to Stopped
-                            let existing_state = {
-                                let g = self.inner.read().await;
-                                g.timer_state.get(&name).cloned()
-                            };
+                            let existing_state = previous.timer_state.get(&name).cloned();
                             snapshot.timer_state.insert(
                                 name.clone(),
                                 existing_state.unwrap_or(TimerRuntimeState::Stopped),
@@ -187,47 +250,64 @@ impl FsUnitRepository {
                             info!(name=%name, path=%path.display().to_string(), "loaded timer");
                             tmr_cnt += 1;
                         }
-                        Err(e) => {
+                        Err(error) => {
                             skipped += 1;
-                            error!(error=%e, path=%path.display().to_string(), "failed to parse timer");
+                            // The last valid timer keeps its target and runtime state as well.
+                            if let Some(old) = keep_or_report(
+                                &previous.timers,
+                                &name,
+                                &path,
+                                "timer",
+                                error,
+                                &mut load_errors,
+                            ) {
+                                snapshot.timers.insert(name.clone(), old);
+                                if let Some(target) = previous.timer_target.get(&name) {
+                                    snapshot.timer_target.insert(name.clone(), target.clone());
+                                }
+                                if let Some(state) = previous.timer_state.get(&name) {
+                                    snapshot.timer_state.insert(name.clone(), *state);
+                                }
+                            }
                         }
                     }
                 }
                 "cgroup" => {
-                    let name = match path.file_stem().and_then(|s| s.to_str()) {
-                        Some(n) => n.to_string(),
-                        None => {
-                            skipped += 1;
-                            warn!(path=%path.display().to_string(), "skip cgroup: bad filename");
-                            continue;
-                        }
+                    let Some(name) = name else {
+                        skipped += 1;
+                        warn!(path=%path.display().to_string(), "skip cgroup: bad filename");
+                        continue;
                     };
-                    let content = match tokio::fs::read_to_string(&path).await {
-                        Ok(c) => c,
-                        Err(e) => {
-                            skipped += 1;
-                            warn!(error=%e, path=%path.display().to_string(), "failed to read cgroup file");
-                            continue;
-                        }
-                    };
-                    match Cgroup::parse_from_str(&content) {
+                    match load_unit_file(&path, "cgroup", Cgroup::parse_from_str).await {
                         Ok(cfg) => {
                             info!(name=%name, path=%path.display().to_string(), "loaded cgroup");
                             snapshot.cgroups.insert(name.clone(), cfg);
 
                             // Preserve existing applied_at if present, otherwise set to now (loaded time)
-                            let existing_applied_at = {
-                                let g = self.inner.read().await;
-                                g.cgroups_applied_at.get(&name).cloned()
-                            };
-                            let applied_at = existing_applied_at.unwrap_or_else(Utc::now);
+                            let applied_at = previous
+                                .cgroups_applied_at
+                                .get(&name)
+                                .cloned()
+                                .unwrap_or_else(Utc::now);
                             snapshot.cgroups_applied_at.insert(name.clone(), applied_at);
 
                             cgrp_cnt += 1;
                         }
-                        Err(e) => {
+                        Err(error) => {
                             skipped += 1;
-                            warn!(error=%e, path=%path.display().to_string(), "failed to parse cgroup");
+                            if let Some(old) = keep_or_report(
+                                &previous.cgroups,
+                                &name,
+                                &path,
+                                "cgroup",
+                                error,
+                                &mut load_errors,
+                            ) {
+                                snapshot.cgroups.insert(name.clone(), old);
+                                if let Some(at) = previous.cgroups_applied_at.get(&name) {
+                                    snapshot.cgroups_applied_at.insert(name.clone(), *at);
+                                }
+                            }
                         }
                     }
                 }
@@ -235,8 +315,10 @@ impl FsUnitRepository {
             }
         }
 
-        // Validate OnUnitInactiveSec timers: target service must have Type=oneshot and Restart=no
-        let timers_to_remove: Vec<String> = snapshot
+        // Validate OnUnitInactiveSec timers: target service must have Type=oneshot.
+        // The restart policy of the target is irrelevant: oneshots are never
+        // restarted automatically.
+        let timers_to_remove: Vec<(String, String)> = snapshot
             .timers
             .iter()
             .filter_map(|(timer_name, timer)| {
@@ -249,38 +331,36 @@ impl FsUnitRepository {
 
                 match snapshot.services.get(&target_service_name) {
                     Some(service) => {
-                        use crate::config::service::{RestartPolicy, ServiceType};
+                        use crate::config::service::ServiceType;
                         if service.service.r#type != ServiceType::Oneshot {
-                            warn!(
-                                timer=%timer_name,
-                                service=%target_service_name,
-                                "OnUnitInactiveSec requires Type=oneshot, skipping timer"
-                            );
-                            return Some(timer_name.clone());
-                        }
-                        if service.service.restart != RestartPolicy::No {
-                            warn!(
-                                timer=%timer_name,
-                                service=%target_service_name,
-                                "OnUnitInactiveSec requires Restart=no, skipping timer"
-                            );
-                            return Some(timer_name.clone());
+                            return Some((
+                                timer_name.clone(),
+                                format!(
+                                    "OnUnitInactiveSec requires the target service {target_service_name} to be Type=oneshot"
+                                ),
+                            ));
                         }
                         None
                     }
-                    None => {
-                        warn!(
-                            timer=%timer_name,
-                            service=%target_service_name,
-                            "target service not found for OnUnitInactiveSec timer, skipping"
-                        );
-                        Some(timer_name.clone())
-                    }
+                    None => Some((
+                        timer_name.clone(),
+                        format!(
+                            "OnUnitInactiveSec target service {target_service_name} not found"
+                        ),
+                    )),
                 }
             })
             .collect();
 
-        for name in &timers_to_remove {
+        for (name, reason) in &timers_to_remove {
+            warn!(timer=%name, error=%reason, "timer is not loaded");
+            load_errors.push(UnitLoadError {
+                name: name.clone(),
+                kind: "timer",
+                path: self.root.join(format!("{}.timer", name)),
+                error: reason.clone(),
+                previous_kept: false,
+            });
             snapshot.timers.remove(name);
             snapshot.timer_state.remove(name);
             snapshot.timer_target.remove(name);
@@ -289,7 +369,7 @@ impl FsUnitRepository {
         }
 
         // Validate OnStartupSec timers: target service must NOT have Autostart=yes
-        let timers_to_remove_startup: Vec<String> = snapshot
+        let timers_to_remove_startup: Vec<(String, String)> = snapshot
             .timers
             .iter()
             .filter_map(|(timer_name, timer)| {
@@ -303,12 +383,12 @@ impl FsUnitRepository {
                 match snapshot.services.get(&target_service_name) {
                     Some(service) => {
                         if service.service.autostart.unwrap_or(true) {
-                            warn!(
-                                timer=%timer_name,
-                                service=%target_service_name,
-                                "OnStartupSec is incompatible with Autostart=yes, skipping timer"
-                            );
-                            return Some(timer_name.clone());
+                            return Some((
+                                timer_name.clone(),
+                                format!(
+                                    "OnStartupSec cannot be combined with Autostart=yes of service {target_service_name}"
+                                ),
+                            ));
                         }
                         None
                     }
@@ -317,7 +397,15 @@ impl FsUnitRepository {
             })
             .collect();
 
-        for name in &timers_to_remove_startup {
+        for (name, reason) in &timers_to_remove_startup {
+            warn!(timer=%name, error=%reason, "timer is not loaded");
+            load_errors.push(UnitLoadError {
+                name: name.clone(),
+                kind: "timer",
+                path: self.root.join(format!("{}.timer", name)),
+                error: reason.clone(),
+                previous_kept: false,
+            });
             snapshot.timers.remove(name);
             snapshot.timer_state.remove(name);
             snapshot.timer_target.remove(name);
@@ -325,22 +413,15 @@ impl FsUnitRepository {
             tmr_cnt = tmr_cnt.saturating_sub(1);
         }
 
-        // Preserve runtime state from old snapshot (timer_startup_fired, service_inactive_since)
-        {
-            let old_guard = self.inner.read().await;
-
-            // Preserve timer_startup_fired for timers that still exist
-            for (name, fired) in &old_guard.timer_startup_fired {
-                if snapshot.timers.contains_key(name) {
-                    snapshot.timer_startup_fired.insert(name.clone(), *fired);
-                }
+        // Preserve runtime state from the old snapshot (timer_startup_fired, service_inactive_since)
+        for (name, fired) in &previous.timer_startup_fired {
+            if snapshot.timers.contains_key(name) {
+                snapshot.timer_startup_fired.insert(name.clone(), *fired);
             }
-
-            // Preserve service_inactive_since for services that still exist
-            for (name, since) in &old_guard.service_inactive_since {
-                if snapshot.services.contains_key(name) {
-                    snapshot.service_inactive_since.insert(name.clone(), *since);
-                }
+        }
+        for (name, since) in &previous.service_inactive_since {
+            if snapshot.services.contains_key(name) {
+                snapshot.service_inactive_since.insert(name.clone(), *since);
             }
         }
 
@@ -348,6 +429,7 @@ impl FsUnitRepository {
             let mut guard = self.inner.write().await;
             *guard = snapshot;
         }
+        *self.load_errors.write().await = load_errors;
         info!(services=svc_cnt, timers=tmr_cnt, cgroups=cgrp_cnt, skipped=skipped, root=%self.root.display(), "repository FS snapshot refreshed");
         Ok(())
     }
@@ -371,6 +453,10 @@ impl UnitRepository for FsUnitRepository {
         Ok(g.services.get(name).cloned())
     }
 
+    async fn load_errors(&self) -> Result<Vec<UnitLoadError>> {
+        Ok(self.load_errors.read().await.clone())
+    }
+
     async fn list_timers(&self) -> Result<Vec<UnitName>> {
         let g = self.inner.read().await;
         let mut v: Vec<_> = g.timers.keys().cloned().collect();
@@ -384,6 +470,9 @@ impl UnitRepository for FsUnitRepository {
     }
 
     async fn get_unit_config(&self, name: &str) -> Result<Option<String>> {
+        // The name comes from an API path. `../x` must not read outside the units
+        // directory.
+        unit_file_stem(name.trim()).map_err(|e| anyhow!("{e}"))?;
         let service_name = name.strip_suffix(".service").unwrap_or(name);
         let timer_name = name.strip_suffix(".timer").unwrap_or(name);
 
@@ -502,10 +591,14 @@ impl UnitRepository for FsUnitRepository {
                     let content = tokio::fs::read_to_string(&file_path)
                         .await
                         .unwrap_or_default();
-                    content.lines().last().and_then(|line| {
-                        serde_json::from_str::<TimerRunRecord>(line)
-                            .ok()
-                            .map(|r| r.fired_at)
+                    // The last run that was started: a skipped firing is not one.
+                    content.lines().rev().find_map(|line| {
+                        match serde_json::from_str::<TimerRunRecord>(line) {
+                            Ok(record) if record.outcome() == TimerRunOutcome::Started => {
+                                Some(record.fired_at)
+                            }
+                            _ => None,
+                        }
                     })
                 } else {
                     None
@@ -619,43 +712,46 @@ impl UnitRepository for FsUnitRepository {
         }
 
         // Перезаписываем файл
-        use tokio::io::AsyncWriteExt;
         let mut content = String::new();
         for rec in &history {
             content.push_str(&serde_json::to_string(rec)?);
             content.push('\n');
         }
 
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&file_path)
-            .await?;
-        file.write_all(content.as_bytes()).await?;
+        // All records at once, or none: writing in place truncated the history
+        // first, and what was interrupted that way was lost.
+        replace_file(&file_path, content.as_bytes())?;
         tracing::info!(file=%file_path.display(), timer=%record.timer_name, success=%record.success, history_size=%history.len(), "timer run recorded");
         Ok(())
     }
 
     async fn set_unit_autostart(&self, unit_name: &str, enabled: bool) -> Result<()> {
+        // `unit_name` is joined onto the units directory: only a plain unit file
+        // name may get there.
+        validate_unit_file_name(unit_name).map_err(|e| anyhow!("{e}"))?;
+
+        // Read, modify and write as one step: two concurrent changes to the same
+        // unit file must not overwrite each other.
+        let _write = self.unit_write_lock.lock().await;
+
         let path = self.root.join(unit_name);
         let content = tokio::fs::read_to_string(&path)
             .await
             .with_context(|| format!("failed to read unit file: {}", path.display()))?;
 
         // Determine section name from extension
-        let section = if unit_name.ends_with(".timer") {
-            "Timer"
-        } else {
-            "Service"
-        };
+        let is_timer = unit_name.ends_with(".timer");
+        let section = if is_timer { "Timer" } else { "Service" };
 
         let value = if enabled { "yes" } else { "no" };
-        let updated = set_ini_field(&content, section, "Autostart", value);
+        // `StartOnBoot=` is another name for `Autostart=` of a service. A line
+        // that still says `yes` would win over the new value.
+        let aliases: &[&str] = if is_timer { &[] } else { &["StartOnBoot"] };
+        let updated = set_ini_field(&content, section, "Autostart", aliases, value);
 
-        tokio::fs::write(&path, &updated)
-            .await
-            .with_context(|| format!("failed to write unit file: {}", path.display()))?;
+        // A failed write (full disk, read-only file system) leaves the unit file
+        // as it was. Writing in place truncated it first and lost the unit.
+        replace_file(&path, updated.as_bytes())?;
 
         Ok(())
     }
@@ -675,15 +771,21 @@ impl UnitRepository for FsUnitRepository {
         }
 
         let content = tokio::fs::read_to_string(&file_path).await?;
-        let mut history = Vec::new();
-        for line in content.lines() {
+        let mut history: Vec<TimerRunRecord> = Vec::new();
+        for (number, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
-            let record: TimerRunRecord = serde_json::from_str(line)?;
-            history.push(record);
+            // One unreadable line (the last one, when runr was killed while
+            // writing it) must not hide the whole history.
+            match serde_json::from_str::<TimerRunRecord>(line) {
+                Ok(record) => history.push(record),
+                Err(e) => {
+                    warn!(file=%file_path.display(), line=number + 1, error=%e, "skipping an unreadable line of the timer history")
+                }
+            }
         }
-        tracing::info!(file=%file_path.display(), timer=%timer_name, count=%history.len(), "timer history loaded");
+        tracing::debug!(file=%file_path.display(), timer=%timer_name, count=%history.len(), "timer history loaded");
         Ok(history)
     }
 }
@@ -834,6 +936,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_unit_autostart_should_change_the_file_and_keep_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            &root.join("app.service"),
+            "[Unit]\nDescription=app\n\n[Service]\nExecStart=/bin/true\nAutostart=yes\n",
+        )
+        .await;
+        let repo = FsUnitRepository::try_new(root).await.unwrap();
+
+        repo.set_unit_autostart("app.service", false).await.unwrap();
+
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("app.service"))
+                .await
+                .unwrap(),
+            "[Unit]\nDescription=app\n\n[Service]\nExecStart=/bin/true\nAutostart=no\n"
+        );
+        // Nothing is left next to the unit file (a `.tmp` file would be ignored,
+        // but it would still be litter in the units directory).
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+
+        repo.set_unit_autostart("app.service", true).await.unwrap();
+        assert!(
+            tokio::fs::read_to_string(root.join("app.service"))
+                .await
+                .unwrap()
+                .contains("Autostart=yes")
+        );
+    }
+
+    #[tokio::test]
+    async fn set_unit_autostart_should_override_the_start_on_boot_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Before the fix `Autostart=no` was inserted above this line and the
+        // service stayed enabled: the last assignment in the section wins.
+        write_file(
+            &root.join("app.service"),
+            "[Service]\nExecStart=/bin/true\nStartOnBoot=true\n",
+        )
+        .await;
+        let repo = FsUnitRepository::try_new(root).await.unwrap();
+
+        repo.set_unit_autostart("app.service", false).await.unwrap();
+
+        let content = tokio::fs::read_to_string(root.join("app.service"))
+            .await
+            .unwrap();
+        assert_eq!(content, "[Service]\nExecStart=/bin/true\nStartOnBoot=no\n");
+        repo.refresh().await.unwrap();
+        let svc = repo.get_service("app").await.unwrap().unwrap();
+        assert_eq!(svc.service.autostart, Some(false));
+    }
+
+    #[tokio::test]
+    async fn set_unit_autostart_should_write_the_timer_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("job.timer"), "[Timer]\nOnCalendar=daily\n").await;
+        let repo = FsUnitRepository::try_new(root).await.unwrap();
+
+        repo.set_unit_autostart("job.timer", false).await.unwrap();
+
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("job.timer"))
+                .await
+                .unwrap(),
+            "[Timer]\nAutostart=no\nOnCalendar=daily\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_unit_autostart_should_keep_the_unit_file_when_the_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let original = "[Service]\nExecStart=/bin/true\nAutostart=yes\n";
+        write_file(&root.join("app.service"), original).await;
+        // Nothing can be written next to the unit file.
+        std::fs::create_dir(root.join("app.service.tmp")).unwrap();
+        let repo = FsUnitRepository::try_new(root).await.unwrap();
+
+        let err = repo
+            .set_unit_autostart("app.service", false)
+            .await
+            .expect_err("the write must fail");
+
+        // The unit file is neither truncated nor changed.
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("app.service"))
+                .await
+                .unwrap(),
+            original
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("cannot update"), "{msg}");
+        assert!(msg.contains("app.service"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn set_unit_autostart_should_report_a_missing_unit_as_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = FsUnitRepository::try_new(root).await.unwrap();
+
+        let err = repo
+            .set_unit_autostart("missing.service", true)
+            .await
+            .expect_err("the unit does not exist");
+
+        // Callers map this to "not found" instead of an internal error.
+        let io = err.downcast_ref::<std::io::Error>().expect("io error");
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn set_unit_autostart_should_not_write_outside_the_units_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        // `../outside/x.service` escapes from the units directory, but stays
+        // inside the temporary directory of the test.
+        let root = dir.path().join("units");
+        std::fs::create_dir(&root).unwrap();
+        let victim = dir.path().join("outside").join("victim.service");
+        std::fs::create_dir(dir.path().join("outside")).unwrap();
+        let original = "[Service]\nExecStart=/bin/true\nAutostart=yes\n";
+        write_file(&victim, original).await;
+        let repo = FsUnitRepository::try_new(&root).await.unwrap();
+
+        let err = repo
+            .set_unit_autostart("../outside/victim.service", false)
+            .await
+            .expect_err("a path must not be accepted as a unit name");
+
+        assert!(format!("{err:#}").contains("invalid unit name"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn get_unit_config_should_not_read_outside_the_units_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("units");
+        std::fs::create_dir(&root).unwrap();
+        let secret = dir.path().join("outside").join("secret.service");
+        std::fs::create_dir(dir.path().join("outside")).unwrap();
+        write_file(&secret, "[Service]\nExecStart=/bin/true\n").await;
+        let repo = FsUnitRepository::try_new(&root).await.unwrap();
+
+        let err = repo
+            .get_unit_config("../outside/secret.service")
+            .await
+            .expect_err("a path must not be accepted as a unit name");
+
+        assert!(format!("{err:#}").contains("invalid unit name"), "{err:#}");
+        assert!(repo.get_unit_config("nginx").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn should_record_and_get_timer_history() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -850,6 +1110,7 @@ mod tests {
             fired_at: Utc::now(),
             success: true,
             error: None,
+            outcome: Some(TimerRunOutcome::Started),
         };
 
         repo.record_timer_run(record.clone()).await.unwrap();
@@ -859,6 +1120,93 @@ mod tests {
         assert_eq!(history[0].timer_name, record.timer_name);
         assert_eq!(history[0].service_name, record.service_name);
         assert_eq!(history[0].success, record.success);
+        assert_eq!(history[0].outcome, record.outcome);
+    }
+
+    #[tokio::test]
+    async fn timer_history_should_tell_a_skipped_start_from_a_started_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = tempfile::tempdir().unwrap();
+        let repo = FsUnitRepository::try_new_with_history(dir.path(), history_dir.path())
+            .await
+            .unwrap();
+        let mk = |service: &str, outcome, success| TimerRunRecord {
+            timer_name: "t".to_string(),
+            service_name: service.to_string(),
+            fired_at: Utc::now(),
+            success,
+            error: None,
+            outcome: Some(outcome),
+        };
+        for (service, outcome, success) in [
+            ("first", TimerRunOutcome::Started, true),
+            ("busy", TimerRunOutcome::Skipped, true),
+            ("again", TimerRunOutcome::Started, true),
+        ] {
+            repo.record_timer_run(mk(service, outcome, success))
+                .await
+                .unwrap();
+        }
+
+        let history = repo.get_timer_history("t").await.unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].service_name, "busy");
+        assert_eq!(history[1].outcome(), TimerRunOutcome::Skipped);
+        assert_eq!(history[2].outcome(), TimerRunOutcome::Started);
+    }
+
+    #[tokio::test]
+    async fn timer_history_should_survive_an_unreadable_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = tempfile::tempdir().unwrap();
+        let repo = FsUnitRepository::try_new_with_history(dir.path(), history_dir.path())
+            .await
+            .unwrap();
+        repo.record_timer_run(TimerRunRecord {
+            timer_name: "cut".to_string(),
+            service_name: "svc".to_string(),
+            fired_at: Utc::now(),
+            success: true,
+            error: None,
+            outcome: Some(TimerRunOutcome::Started),
+        })
+        .await
+        .unwrap();
+        // A line cut in the middle by a crash, and one of an older version.
+        let file = history_dir
+            .path()
+            .join("history")
+            .join("timers")
+            .join("cut.jsonl");
+        let complete = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                "{{\"timer_name\":\"cut\",\"service_name\":\"old\",\"fired_at\":\"2026-01-01T00:00:00Z\",\"success\":false,\"error\":\"boom\"}}\n{{\"timer_name\":\"cut\",\"servi\n{complete}"
+            ),
+        )
+        .unwrap();
+
+        let history = repo.get_timer_history("cut").await.unwrap();
+        // The old record is read without its missing `outcome`.
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].outcome(), TimerRunOutcome::Failed);
+        assert_eq!(history[1].outcome(), TimerRunOutcome::Started);
+
+        // The next record is written without the unreadable line.
+        repo.record_timer_run(TimerRunRecord {
+            timer_name: "cut".to_string(),
+            service_name: "next".to_string(),
+            fired_at: Utc::now(),
+            success: true,
+            error: None,
+            outcome: Some(TimerRunOutcome::Started),
+        })
+        .await
+        .unwrap();
+        let history = repo.get_timer_history("cut").await.unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].service_name, "next");
     }
 }
 

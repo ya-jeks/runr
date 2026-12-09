@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use crate::common::metrics::MetricsProvider;
 use crate::http::controllers::action_runner::ActionRunner;
-use crate::http::dto::{ActionAck, ApiResult, CapabilityMatrix, DaemonInfo};
-use crate::orchestration::Supervisor;
+use crate::http::dto::{ActionAck, ApiError, ApiResult, CapabilityMatrix, DaemonInfo};
+use crate::orchestration::{ShutdownSignal, Supervisor};
 
 /// Controller for daemon-level operations: healthz, info, capabilities, shutdown
 #[derive(Clone)]
@@ -12,6 +12,8 @@ pub struct DaemonController {
     metrics: Arc<MetricsProvider>,
     action_runner: ActionRunner,
     started_at: chrono::DateTime<chrono::Utc>,
+    /// Raises the process-wide shutdown so that `main` exits after the services stopped.
+    shutdown: ShutdownSignal,
 }
 
 impl DaemonController {
@@ -20,12 +22,14 @@ impl DaemonController {
         metrics: Arc<MetricsProvider>,
         action_runner: ActionRunner,
         started_at: chrono::DateTime<chrono::Utc>,
+        shutdown: ShutdownSignal,
     ) -> Self {
         Self {
             supervisor,
             metrics,
             action_runner,
             started_at,
+            shutdown,
         }
     }
 
@@ -33,7 +37,14 @@ impl DaemonController {
         Ok(())
     }
 
+    /// The supervisor is ready until a shutdown has been requested: a supervisor
+    /// that is stopping its services must not be reported as a healthy instance.
     pub async fn readyz(&self) -> ApiResult<()> {
+        if self.shutdown.requested_code().is_some() {
+            return Err(ApiError::Unavailable {
+                message: "shutdown in progress".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -63,13 +74,21 @@ impl DaemonController {
         })
     }
 
+    /// Stops all services and then the supervisor process itself.
+    ///
+    /// Stopping only the services would leave a process that still answers
+    /// `/healthz` and `/readyz` with 200 while managing nothing.
     pub async fn shutdown(&self) -> ApiResult<ActionAck> {
         let sup = self.supervisor.clone();
+        let shutdown = self.shutdown.clone();
         self.action_runner
-            .run(
-                "shutdown enqueued",
-                move || async move { sup.shutdown().await },
-            )
+            .run("shutdown enqueued", move || async move {
+                let result = sup.shutdown().await;
+                // `main` owns the exit: it performs the (now quick) shutdown
+                // sequence and terminates the process.
+                shutdown.request(0);
+                result
+            })
             .await
     }
 }
@@ -138,6 +157,7 @@ mod tests {
                 pgid: Some(1234),
                 last_known_pid: Some(1234),
                 restarts: 0,
+                stop_timeout: std::time::Duration::from_secs(10),
                 last_state_change_at: now - chrono::Duration::seconds(100),
                 running_since: Some(now - chrono::Duration::seconds(100)),
                 down_since: None,
@@ -169,7 +189,8 @@ mod tests {
         let metrics = Arc::new(MetricsProvider::new(time.clone()));
         let sup: Arc<Box<dyn Supervisor + Send>> = Arc::new(Box::new(DummySup));
         let runner = ActionRunner::new(ActionRegistry::new(), time.clone());
-        let controller = DaemonController::new(sup, metrics, runner, Utc::now());
+        let controller =
+            DaemonController::new(sup, metrics, runner, Utc::now(), ShutdownSignal::default());
 
         let result = controller.healthz().await;
         assert!(result.is_ok());
@@ -181,7 +202,8 @@ mod tests {
         let metrics = Arc::new(MetricsProvider::new(time.clone()));
         let sup: Arc<Box<dyn Supervisor + Send>> = Arc::new(Box::new(DummySup));
         let runner = ActionRunner::new(ActionRegistry::new(), time.clone());
-        let controller = DaemonController::new(sup, metrics, runner, Utc::now());
+        let controller =
+            DaemonController::new(sup, metrics, runner, Utc::now(), ShutdownSignal::default());
 
         let info = controller.daemon_info().await.unwrap();
         assert_eq!(info.name, "runr");

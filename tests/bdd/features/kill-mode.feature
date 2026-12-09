@@ -12,6 +12,9 @@ Feature: KillMode - systemd-compatible signal control on service stop
       """
     And I trigger a units refresh
     Then the service "killmode-cg" status should be "Running"
+    # Running is reported as soon as the process is spawned: give the shell time
+    # to install its trap handlers before SIGTERM arrives.
+    And I wait for 1 seconds
     When I stop the service "killmode-cg"
     Then the service "killmode-cg" status should be "Stopped"
     And the artifact "/tmp/killmode-cg-main" should exist with wait 5 seconds
@@ -59,6 +62,7 @@ Feature: KillMode - systemd-compatible signal control on service stop
       """
     And I trigger a units refresh
     Then the service "killmode-none" status should be "Running"
+    And I wait for 1 seconds
     When I stop the service "killmode-none"
     Then the service "killmode-none" status should be "Stopped"
     # ExecStop was executed
@@ -80,6 +84,7 @@ Feature: KillMode - systemd-compatible signal control on service stop
       """
     And I trigger a units refresh
     Then the service "killmode-mixed" status should be "Running"
+    And I wait for 1 seconds
     When I stop the service "killmode-mixed"
     Then the service "killmode-mixed" status should be "Stopped"
     # Main process received SIGTERM (but ignores it and continues running until SIGKILL)

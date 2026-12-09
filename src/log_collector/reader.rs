@@ -17,6 +17,10 @@ pub struct LogReader {
     directory: PathBuf,
 }
 
+/// Upper bound of what `tail` reads from one file. A multi-gigabyte log must
+/// not be loaded into the supervisor's memory by a single request.
+pub const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
+
 impl LogReader {
     /// Create a new LogReader for the given log directory.
     pub fn new(directory: PathBuf) -> Self {
@@ -31,6 +35,10 @@ impl LogReader {
     /// Read the last N lines from current.log.
     /// Returns error if the log file cannot be opened for reasons other than non-existence.
     /// If the file doesn't exist, returns an empty string.
+    ///
+    /// `lines == 0` returns everything that is in the file. Never more than the
+    /// last [`MAX_TAIL_BYTES`] are read, so the result may start in the middle of
+    /// a line for larger files.
     pub async fn tail(&self, lines: u64) -> Result<String> {
         let path = self.current_log_path();
         let mut file = match File::open(&path).await {
@@ -49,9 +57,13 @@ impl LogReader {
             return Ok(String::new());
         }
 
+        // Never look further back than this: the tail of a huge log is read, not all of it.
+        let floor = file_size.saturating_sub(MAX_TAIL_BYTES);
+
         if lines == 0 {
-            // Read entire file if lines is 0
-            let mut result = vec![0u8; file_size as usize];
+            // Everything that is still inside the byte limit
+            let mut result = vec![0u8; (file_size - floor) as usize];
+            file.seek(SeekFrom::Start(floor)).await?;
             file.read_exact(&mut result).await?;
             return Ok(String::from_utf8_lossy(&result).into_owned());
         }
@@ -61,8 +73,8 @@ impl LogReader {
         let mut buffer = vec![0u8; 8192];
 
         // Read backwards to find N+1 newlines (to get N lines)
-        while pos > 0 && lines_found < lines {
-            let read_size = (pos as usize).min(buffer.len());
+        while pos > floor && lines_found < lines {
+            let read_size = (pos - floor).min(buffer.len() as u64) as usize;
             pos -= read_size as u64;
 
             file.seek(SeekFrom::Start(pos)).await?;
@@ -86,9 +98,10 @@ impl LogReader {
             }
         }
 
-        // If we're here, we reached the start of the file before finding N lines
-        file.seek(SeekFrom::Start(0)).await?;
-        let mut result = vec![0u8; file_size as usize];
+        // If we're here, we reached the start of the file (or of the byte limit)
+        // before finding N lines
+        file.seek(SeekFrom::Start(pos)).await?;
+        let mut result = vec![0u8; (file_size - pos) as usize];
         file.read_exact(&mut result).await?;
         Ok(String::from_utf8_lossy(&result).into_owned())
     }
@@ -281,6 +294,33 @@ mod tests {
         let reader = LogReader::new(dir.path().to_path_buf());
         let result = reader.tail(10).await.unwrap();
         assert!(result.is_empty());
+    }
+
+    #[tokio::test]
+    async fn should_never_read_more_than_the_byte_limit() {
+        let dir = TempDir::new().unwrap();
+        let log_path = dir.path().join("current.log");
+        let line = "x".repeat(1000) + "\n";
+        let total_lines = (MAX_TAIL_BYTES / line.len() as u64) * 2;
+        {
+            let mut file = std::fs::File::create(&log_path).unwrap();
+            for _ in 0..total_lines {
+                file.write_all(line.as_bytes()).unwrap();
+            }
+        }
+
+        let reader = LogReader::new(dir.path().to_path_buf());
+        // More lines than the file has and lines=0 both used to load the whole file.
+        for lines in [0, u64::MAX] {
+            let result = reader.tail(lines).await.unwrap();
+            assert!(
+                result.len() as u64 <= MAX_TAIL_BYTES,
+                "read {} bytes for lines={lines}",
+                result.len()
+            );
+            // The most recent line is always there.
+            assert!(result.ends_with(&line));
+        }
     }
 
     #[tokio::test]

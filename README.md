@@ -70,7 +70,7 @@ Inside a standard Kubernetes pod or Docker container with bridge networking, `12
 - **`--http-listen-api 0.0.0.0:8010`** — explicitly binds to all interfaces
 - **`hostNetwork: true`** in a Kubernetes pod spec
 
-In these cases, any process on the host (or on the network, if no firewall) can execute commands inside the container through the API.
+In these cases, any process on the host (or on the network, if no firewall) can execute commands inside the container through the API. `POST /api/v1/daemon/shutdown` stops all services and then runr itself.
 
 If you need the API accessible outside the container, restrict access at the network level (firewall rules, NetworkPolicy in Kubernetes, or a reverse proxy with authentication).
 
@@ -118,7 +118,7 @@ runr takes systemd's configuration format and lifecycle model and packages them 
 
 PostgreSQL, MySQL, and most traditional databases fork on startup. The postmaster forks into background, writes its PID to a file, and the parent exits. supervisord, runit, and s6 see the parent exit and think the service crashed.
 
-runr tracks the forked daemon via `Type=forking` + `PIDFile`. After the parent exits, it reads the PID file, verifies the daemon is alive via `/proc/<pid>`, and monitors it with PID reuse detection (comparing `/proc/<pid>/cmdline` snapshots). On daemon exit, restart policy kicks in.
+runr tracks the forked daemon via `Type=forking` + `PIDFile`. After the parent exits, it reads the PID file, verifies the daemon is alive via `/proc/<pid>`, and monitors it with PID reuse detection: the start time of the process tells it apart from a later process that gets the same PID. Nothing is sent to such a process. On daemon exit, restart policy kicks in.
 
 For services that fork without writing PID files, runr tracks the process group (PGID). The service is alive as long as at least one process in the group exists.
 
@@ -132,11 +132,15 @@ When Kubernetes sends SIGTERM to the pod, you have `terminationGracePeriodSecond
 3. Wait up to `TimeoutStopSec` for the process to exit
 4. If still alive, escalate to SIGKILL
 
+runr waits for every service for up to its own `TimeoutStopSec`, so a database that needs minutes to flush gets them. Set Kubernetes `terminationGracePeriodSeconds` above the longest `TimeoutStopSec` of your units, otherwise the kubelet kills the pod while a service is still shutting down.
+
 `KillMode` controls signal scope:
-- `control-group` (default) — SIGTERM to the entire process group
+- `control-group` (default) — SIGTERM to the entire process group (and to descendants that moved to another session)
 - `mixed` — SIGTERM to main process, SIGKILL to group on timeout
 - `process` — signal only the main process, leave children alone
 - `none` — skip SIGTERM, only run ExecStop; safety SIGKILL as last resort
+
+A process group is not a cgroup: a daemon that double-forks into a new session cannot be reached by `control-group`.
 
 `$MAINPID`, `$PGID`, `$LAST_PID` are available in `ExecStop`.
 
@@ -157,7 +161,11 @@ Trigger types:
 - `OnUnitInactiveSec` — fire after the target service finishes (repeating, paired with `OnStartupSec`)
 - `RandomizedDelaySec` — jitter to prevent thundering herd
 
-If the previous run is still going when the next trigger fires, it's skipped.
+Calendar expressions are evaluated in **UTC**; there is no time zone support. A weekday range may wrap around the end of the week: `Fri..Mon 22:30` fires on Friday, Saturday, Sunday and Monday.
+
+If the previous run is still going when the next trigger fires, nothing is started. `runr timer-history <name>` shows what became of each firing: `SUCCESS` (the service was started), `SKIPPED` (it was still running) or `FAILED` (it could not be started). It does not tell how the job ended: check the state of the target service for that.
+
+A timer with `Autostart=no` is not scheduled until `runr start <timer>` or `runr enable <timer> --now`.
 
 ### Shared cgroups
 
@@ -179,7 +187,9 @@ runr background list
 runr background log a1b2c3
 ```
 
-Background services are identified by UUID, persist state to disk (survive runr restarts), and stop via SIGTERM → timeout → SIGKILL. `systemd-run` compatibility mode also works.
+Background services are identified by UUID, persist state to disk (survive runr restarts), and stop via SIGTERM → timeout → SIGKILL. Their output is captured as raw bytes, so binary or non-UTF-8 output is fine. A job that handles SIGTERM and exits 0 is reported as `Exited`, not as a failure.
+
+`systemd-run --wait` exits with the job's exit code, or with `128 + signal` when the job was killed by a signal.
 
 ### Log management
 
@@ -196,7 +206,11 @@ Sink=stdout
 Prefix=[%T %s pid=%p]
 ```
 
-Rotation by size and time, gzip compression, configurable retention. Line prefixes with dynamic placeholders: `%T` (timestamp), `%s` (service name), `%p` (PID), `%R` (restart count), `%S` (stdout/stderr), `%d` (date), `%I` (ISO 8601), `%U` (unix epoch). Services continue running when disk fills up — log writes are discarded, the process isn't killed.
+Rotation by size and time, gzip compression, configurable retention. Retention removes only the files runr created itself (`<unix-seconds>.log[.gz]`); other files in the directory are never touched, so `Directory=` may point to a directory the service writes its own logs to.
+
+Without a `[Log]` section the service inherits runr's stdout and stderr (same for `ExecStartPre`, `ExecStop` and `ExecReload`).
+
+Line prefixes with dynamic placeholders: `%T` (timestamp), `%s` (service name), `%p` (PID), `%R` (restart count), `%S` (stdout/stderr), `%d` (date), `%I` (ISO 8601), `%U` (unix epoch). Services continue running when disk fills up — log writes are discarded, the process isn't killed.
 
 **Integrated syslog server** for legacy applications:
 ```ini
@@ -211,7 +225,7 @@ max_size = 50M
 max_count = 10
 ```
 
-Applications that only speak syslog work without rsyslog, logrotate, or cron in the image.
+Applications that only speak syslog work without rsyslog, logrotate, or cron in the image. The socket is created world-writable (mode `0666`, like `/dev/log`), so services running as another `User=` can log too.
 
 **Log inspection:**
 ```bash
@@ -227,7 +241,9 @@ When runr is PID 1, it handles what the kernel expects from init:
 - **Zombie reaping.** Calls `waitpid(-1, WNOHANG)` every 200ms. Prevents zombie accumulation from PostgreSQL backends orphaned during connection termination.
 - **Signal forwarding.** SIGTERM from kubelet triggers per-service shutdown sequences instead of letting the kernel SIGKILL everything after the grace period.
 - **Cgroup v2 initialization.** Creates `/sys/fs/cgroup/runr`, moves itself there, enables `cpu`, `io`, `memory` controllers. Services can override placement with `Cgroup=`.
-- **Subreaper.** Sets `PR_SET_CHILD_SUBREAPER` so orphaned grandchild processes are reparented to runr.
+- **Subreaper.** Sets `PR_SET_CHILD_SUBREAPER` so orphaned grandchild processes are reparented to runr. The exit status of a `Type=forking` daemon is recovered from it, so `Restart=on-failure` can tell a crash from a clean exit.
+- **Single instance.** The supervisor takes an exclusive lock on `<log-dir>/runr.lock` and binds its HTTP port before it starts any service: a second supervisor on the same units, or a port that cannot be bound, never gets as far as launching processes.
+- **Crash containment.** A panic in one service actor does not abort PID 1: the service is marked failed and the others keep running. The release profile therefore does not use `panic = "abort"`.
 
 ### Dynamic reconfiguration
 
@@ -254,6 +270,20 @@ Hot-reload applies changes at different lifecycle points:
 | Requires restart | Type (different actor) |
 
 Services in Failed state with `Restart=always` or `on-failure` get restarted automatically on reload.
+
+A unit file that becomes invalid does not take its service down: the last loaded configuration stays in effect and every other change of the reload is applied. The command reports it and exits with code 1:
+
+```
+Error: 1 unit file(s) could not be loaded, other changes were applied: /etc/runr/db.service: failed to parse service: unknown key in Service: ExecStopPost (last loaded configuration kept)
+```
+
+`runr list-units` shows such units with the reason (`CONFIG ERROR, last loaded configuration kept: ...`); a unit file that never loaded is listed with state `Failed`. The error stays reported on every reload until the file is fixed.
+
+A change that cannot be applied to a running service is retried by the next reload and reported as well:
+
+```
+Error: daemon-reload completed with problems: 1 unit file(s) could not be loaded: /etc/runr/db.service: failed to parse service: unknown key in Service: ExecStopPost (last loaded configuration kept)
+```
 
 ### Systemd compatibility modes
 
@@ -435,7 +465,7 @@ Group=postgres
 WorkingDirectory=/var/lib/postgresql
 
 # Restart policy
-Restart=no|on-failure|always|halt     # default: always
+Restart=no|on-failure|always|halt     # default: always; ignored for Type=oneshot
 RestartSec=5s                         # delay between restarts (default: 2s)
 
 # Timeouts
@@ -457,6 +487,7 @@ CapabilityBoundingSet=CAP_CHOWN CAP_KILL  # Linux capabilities to keep
 # Environment
 Environment=PGDATA=/pgdata
 Environment=PGPORT=5432
+Environment="PGOPTIONS=-c work_mem=64MB"   # quotes keep a value with spaces together
 EnvironmentFile=/etc/postgresql/env       # load from file
 EnvironmentFile=-/etc/postgresql/env.local # prefix - = optional (ignore if missing)
 
@@ -477,6 +508,15 @@ PrefixFile=[%d %T]                   # override prefix for log file
 
 **Prefix placeholders:** `%s` (service name), `%T` (HH:MM:SS.mmm), `%d` (YYYY-MM-DD), `%I` (ISO 8601), `%U` (unix epoch.ms), `%S` (O=stdout, E=stderr), `%p` (PID), `%R` (restart count), `%%` (literal %)
 
+**Unit file rules:**
+
+- Every line is `Key=Value`, a `[Section]` header or a comment (`#`, `;`). Anything else, a typo like `Autostart no`, is an error: the unit is not loaded with settings other than the ones written in the file.
+- `Exec*` commands are split like a shell splits words: quotes group words, `""` is an empty argument, and a backslash escapes only `"`, `\`, `$` and `` ` `` inside double quotes.
+- `$VAR` and `${VAR}` in an `Exec*` command are expanded from the environment of the service; an unknown variable is left as is. `\$VAR` is not expanded: the command receives `$VAR`, for the shell of the service.
+- `Environment=` takes `NAME=VALUE` assignments separated by spaces. Single or double quotes keep a value with spaces together: `"A=one two"`, `B="three four"`. A word without `=` is an error.
+- `StartOnBoot=` is another name for `Autostart=`. `runr enable` and `runr disable` change both.
+- `MaxMemoryRSS` is checked once a second against the memory the service uses right now: anonymous and file-backed pages of all its processes are summed, and shared memory is counted once. It is an estimate from `/proc` (a file mapped by several processes is counted for each of them). A hard limit is `MemoryMax=` of a `.cgroup` unit.
+
 ### Timer file (.timer)
 
 ```ini
@@ -486,16 +526,16 @@ OnStartupSec=30s                      # fire once after runr starts
 OnUnitInactiveSec=5min                # fire after target service stops (requires OnStartupSec)
 RandomizedDelaySec=600                # jitter to prevent thundering herd
 Unit=backup                           # target service (default: timer name)
-Autostart=yes|no                      # auto-start timer (default: yes)
+Autostart=yes|no                      # auto-start timer (default: yes); changed by runr enable|disable
 ```
 
-**Calendar syntax:** `Mon..Fri 03:00`, `*-*-* *:0/5` (every 5 min), `*-*-1..7 18:00`, `hourly`, `daily`, `weekly`, `monthly`, `yearly`
+**Calendar syntax:** `Mon..Fri 03:00`, `Fri..Mon 22:30` (wraps around the weekend), `*-*-* *:0/5` (every 5 min), `*-*-1..7 18:00`, `hourly`, `daily`, `weekly`, `monthly`, `yearly`
 
 **Rules:**
 - At least one of `OnCalendar` or `OnStartupSec` required
 - `OnUnitInactiveSec` requires `OnStartupSec`, cannot be combined with `OnCalendar`
-- Target service for `OnUnitInactiveSec` should be `Type=oneshot` with `Restart=no` (recommended, not enforced)
-- Double-run prevention: if target service is still running, the trigger is skipped
+- Target service for `OnUnitInactiveSec` must be `Type=oneshot`; its restart policy is irrelevant
+- Double-run prevention: if target service is still running, nothing is started and the firing is recorded as `SKIPPED`
 
 ### Cgroup file (.cgroup)
 
@@ -534,12 +574,18 @@ max_age = 720h
 
 | Policy | Behavior |
 |--------|----------|
-| `no` | Never restart. Service transitions to Stopped. |
-| `on-failure` | Restart if exit code != 0 or killed by signal (except SIGTERM). |
+| `no` | Never restart. Service transitions to Stopped (Failed if the exit was not clean). |
+| `on-failure` | Restart if exit code != 0 or killed by signal (except SIGTERM, SIGINT, SIGHUP, SIGPIPE). |
 | `always` | Restart on any exit. |
-| `halt` | On crash (non-zero exit or signal): halt the supervisor and all services. On clean exit (code 0): transition to Stopped without halt. |
+| `halt` | On crash (non-zero exit or signal): stop all services and exit runr with code 9. On clean exit (code 0): transition to Stopped without halt. |
 
-`Restart=halt` is for critical services where local recovery is impossible. If PostgreSQL's postmaster can't start (corrupted `pg_control`, missing data directory), the pod needs a fresh start on a different node.
+The policy also applies to a **failed start** (ExecStartPre or ExecStart failure, missing binary, PID file timeout): the service goes to `Backoff` and is started again after `RestartSec` until it works or is stopped. With `Restart=no` a service that cannot be started ends in `Failed` and stays there.
+
+While waiting in `Backoff` the service still accepts commands: `runr stop` cancels the pending restart, and a stop on a failed service resets it to `Stopped` (it is not restarted until you start it or reload the units).
+
+If the exit status of a process is unknown (a daemon that is not a child of runr, an adopted survivor), it counts as a failure for `on-failure` and never triggers `halt`.
+
+`Restart=halt` is for critical services where local recovery is impossible. If PostgreSQL's postmaster can't start (corrupted `pg_control`, missing data directory), the pod needs a fresh start on a different node. The other services are stopped gracefully first, each with its own `TimeoutStopSec`.
 
 ---
 
@@ -548,7 +594,7 @@ max_age = 720h
 ```bash
 # Service control
 runr start|stop|restart|reload <name>
-runr kill -s TERM|KILL|HUP|INT <name>
+runr kill -s TERM|KILL|HUP|INT [--scope main|group] <name>
 runr enable|disable [--now] <name>
 
 # Status
@@ -557,9 +603,10 @@ runr list-services [--state running,failed]
 runr list-timers
 runr list-units [--type service|timer]
 runr is-active|is-failed|is-enabled <name>
+runr timer-history <name>           # what became of each firing of a timer
 
 # Logs
-runr log <name> [-n 50] [-f]
+runr log <name> [-n N] [-f]          # the last 10 lines by default
 
 # Configuration
 runr daemon-reload                    # reload all unit files from disk
@@ -577,6 +624,16 @@ runr healthz / readyz                 # probe endpoints
 # Completions
 runr completion bash|zsh|fish
 ```
+
+`runr kill` combines the signal with what it does to the service:
+
+| Signal | Effect |
+|---|---|
+| `TERM`, `INT` | the regular stop sequence (`ExecStop`, `KillMode`); the service ends up `Stopped` and is not restarted |
+| `HUP` | reload (`ExecReload`, or `SIGHUP` when it is not set) |
+| `KILL` | `SIGKILL` without a restart. `--scope group` (the default) sends it to the whole process group, `--scope main` to the main process only |
+
+`runr enable` and `runr disable` set `Autostart=` in the unit file, for timers as well as for services; `runr is-enabled` shows it. `--now` also starts or stops the unit.
 
 ### Output control
 
@@ -599,7 +656,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 musl build produces a statically linked binary with no runtime dependencies. Copy it into any Linux container image — Alpine, Debian, Ubuntu, Fedora, `scratch` — and it works. No glibc version matching, no shared library hunt.
 
-Release profile: `codegen-units = 1`, LTO, `opt-level = "s"`, symbols stripped, `panic = "abort"`. Uses jemalloc as global allocator.
+Release profile: `codegen-units = 1`, LTO, `opt-level = "s"`, symbols stripped. Uses jemalloc as global allocator. Panics unwind (no `panic = "abort"`): an abort of PID 1 would make the kernel SIGKILL every service in the container, while a panicking task only affects its own service.
 
 ### Container images
 
@@ -626,7 +683,7 @@ ENTRYPOINT ["/usr/bin/runr", "supervisor"]
 
 ## Testing
 
-BDD tests with Cucumber covering 47 feature files:
+BDD tests with Cucumber covering 55 feature files:
 
 ```bash
 make cucumber                          # all BDD tests locally
@@ -635,3 +692,7 @@ make cucumber TAGS=@smoke              # by tag
 ```
 
 Tags: `@linux-only` (skipped on macOS), `@pid1-only` (Docker-only), `@smoke`, `@critical`
+
+## License
+
+BSD 3-Clause. See [LICENSE](LICENSE).

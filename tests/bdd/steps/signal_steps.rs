@@ -61,6 +61,14 @@ async fn when_send_signal_to_supervisor(world: &mut SupervisorWorld, sig: String
     tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
+#[then("the supervisor process should be alive")]
+async fn then_supervisor_alive(world: &mut SupervisorWorld) {
+    let tester = world.get_tester().await;
+    let pid = tester.get_pid().expect("Supervisor process not found");
+    let alive = is_process_alive(pid as i32).await;
+    assert!(alive, "Supervisor process {} should still be alive", pid);
+}
+
 #[then("the supervisor process should not be alive")]
 async fn then_supervisor_not_alive(world: &mut SupervisorWorld) {
     let tester = world.get_tester().await;

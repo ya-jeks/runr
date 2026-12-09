@@ -136,6 +136,34 @@ async fn when_trigger_refresh(world: &mut SupervisorWorld) {
         .expect("Failed to refresh units");
 }
 
+/// Writes a unit file that is known to be invalid. The reload that follows
+/// applies everything else and reports the broken file as a failure.
+#[when(expr = "I add an invalid service file {string} with:")]
+async fn when_add_invalid_service_file(
+    world: &mut SupervisorWorld,
+    name: String,
+    step: &cucumber::gherkin::Step,
+) {
+    let tester = world.get_tester().await;
+    let content = step.docstring().expect("content not found").to_string();
+    tester.write_unit(&name, &content);
+    tester
+        .refresh_units_ignoring_config_errors()
+        .await
+        .expect("Failed to refresh units");
+}
+
+/// Used by scenarios that deliberately add an invalid unit file: the reload
+/// applies everything else and reports the broken file as a failure.
+#[when("I trigger a units refresh ignoring config errors")]
+async fn when_trigger_refresh_ignoring_config_errors(world: &mut SupervisorWorld) {
+    let tester = world.get_tester().await;
+    tester
+        .refresh_units_ignoring_config_errors()
+        .await
+        .expect("Failed to refresh units");
+}
+
 #[given(expr = "I start the service {string}")]
 #[when(expr = "I start the service {string}")]
 async fn when_start_service(world: &mut SupervisorWorld, name: String) {

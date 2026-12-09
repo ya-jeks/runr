@@ -4,10 +4,11 @@ use std::time::Duration;
 use anyhow::{Context, Result as AnyResult};
 
 use crate::common::config_utils::{parse_duration_custom_err, parse_size_bytes_custom_err};
+use crate::common::env::parse_env_assignments;
 use crate::common::ini_utils::{IniLine, classify_ini_line};
 use crate::config::parser::ServiceParseError as ParseError;
 
-use super::{LogSection, RestartPolicy, Service, ServiceType};
+use super::{LogSection, Service, ServiceType};
 
 impl Service {
     /// Pure parser: parse a service unit from an INI-like string.
@@ -38,6 +39,9 @@ impl Service {
                     }
                     _ => return Err(ParseError::UnknownSection(name.to_string())),
                 },
+                IniLine::NotAnAssignment(line) => {
+                    return Err(ParseError::NotAnAssignment(line.to_string()));
+                }
                 IniLine::KeyValue(k, v) => (k, v),
             };
 
@@ -114,14 +118,14 @@ impl Service {
                         }
                     }
                     "Environment" => {
-                        if !value.is_empty() {
-                            // Support multiple tokens separated by whitespace
-                            for token in value.split_whitespace() {
-                                if let Some((k, v)) = token.split_once('=') {
-                                    out.service.environment.push((k.to_string(), v.to_string()));
-                                }
-                            }
-                        }
+                        // Quotes keep the words of one assignment together, so a
+                        // value can contain spaces. A word without `=` used to be
+                        // dropped silently, and `Environment="A=one two"` set `A`
+                        // to `"one`.
+                        let assignments = parse_env_assignments(value).map_err(|reason| {
+                            ParseError::InvalidEnvironment(format!("{reason} in '{value}'"))
+                        })?;
+                        out.service.environment.extend(assignments);
                     }
                     "EnvironmentFile" => {
                         if !value.is_empty() {
@@ -380,20 +384,9 @@ impl Service {
         if out.service.exec_start.trim().is_empty() {
             return Err(ParseError::MissingField("Service.ExecStart"));
         }
-        // 2) For Type=oneshot we require explicit Restart=no
-        if matches!(out.service.r#type, ServiceType::Oneshot)
-            && out.service.restart != RestartPolicy::No
-        {
-            // Important: default Restart policy is Always, which makes implicit oneshot invalid.
-            // We intentionally fail fast here to force explicit Restart=no for oneshot.
-            return Err(ParseError::InvalidEnum(
-                "Service.Restart",
-                format!(
-                    "invalid for Type=oneshot: expected 'no', got '{:?}'",
-                    out.service.restart
-                ),
-            ));
-        }
+        // 2) For Type=oneshot the restart policy is irrelevant: oneshots are never
+        //    restarted automatically (see `compute_restart_decision`), so any value,
+        //    including the default, is accepted. `Restart=no` is only a convention.
 
         // 3) For Type=forking, PIDFile is optional.
         // If PIDFile is not set, the service will be monitored via process group (PGID).

@@ -110,7 +110,9 @@ pub struct SpawnSpec {
     pub limit_nofile: Option<u64>,
     /// Nice priority (greater → lower priority). None = do not change.
     pub nice: Option<i32>,
-    /// Capability names to drop/limit (Linux-only). Empty = leave as is.
+    /// Capabilities to KEEP in the process's capability bounding set (Linux only),
+    /// same meaning as systemd's `CapabilityBoundingSet=`: every other capability is
+    /// dropped before `exec()`. Empty = leave the bounding set as is.
     pub capability_bounding_set: Vec<String>,
     /// Path to cgroup_procs_path pids file to write child PID. None = do nothing.
     pub cgroup_pids_file: Option<PathBuf>,

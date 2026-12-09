@@ -33,8 +33,15 @@ impl RunrClient {
     }
 
     pub fn new(base: String) -> Result<Self> {
-        if !base.starts_with("http://") && !base.starts_with("https://") {
-            return Err(anyhow!("api base must start with http:// or https://"));
+        // The supervisor API is plain HTTP: `https://` used to be accepted here
+        // and then sent unencrypted.
+        if base.starts_with("https://") {
+            return Err(anyhow!(
+                "https:// is not supported by the supervisor API, use http://"
+            ));
+        }
+        if !base.starts_with("http://") {
+            return Err(anyhow!("api base must start with http://"));
         }
         Ok(Self {
             base: base.trim_end_matches('/').to_string(),

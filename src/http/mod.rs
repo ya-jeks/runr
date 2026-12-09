@@ -394,4 +394,81 @@ mod tests {
 
         assert_eq!(res.status(), StatusCode::OK);
     }
+
+    async fn status_of(uri: &str) -> StatusCode {
+        let api: Arc<dyn dto::RunrHttpApi> = Arc::new(DummyApi);
+        let app = build_router(api);
+
+        app.oneshot(
+            Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    }
+
+    #[tokio::test]
+    async fn should_route_ordinary_unit_names() {
+        for uri in [
+            "/api/v1/services/nginx.service",
+            "/api/v1/services/nginx",
+            "/api/v1/timers/backup.timer",
+            "/api/v1/units/nginx.service/config",
+        ] {
+            assert_eq!(status_of(uri).await, StatusCode::OK, "{uri}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod path_parameter_tests {
+    use axum::extract::Path;
+    use axum::http::Request;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    use super::Router;
+
+    async fn echo_name(Path(name): Path<String>) -> String {
+        name
+    }
+
+    #[tokio::test]
+    async fn should_decode_percent_encoded_path_parameters() {
+        let app: Router = Router::new().route("/services/:name", get(echo_name));
+
+        async fn name_of(app: &Router, uri: &str) -> String {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&body).into_owned()
+        }
+
+        // The router matches on the raw path, so `%2F` does not change the route,
+        // but the handler still receives `/`. A unit name is used as a file name:
+        // this is why the controllers check every name they get (see
+        // `controllers::unit_name`) instead of relying on the router.
+        assert_eq!(
+            name_of(&app, "/services/nginx.service").await,
+            "nginx.service"
+        );
+        assert_eq!(
+            name_of(&app, "/services/..%2F..%2Fetc%2Fpasswd").await,
+            "../../etc/passwd"
+        );
+        assert_eq!(name_of(&app, "/services/%2E%2E").await, "..");
+    }
 }

@@ -2,6 +2,7 @@
 //! Contains shared types/traits and pure functions that do not depend on I/O.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -24,6 +25,24 @@ pub struct ServiceStartPromise {
     pub source_timer: UnitName,
 }
 
+/// A unit file that could not be loaded during the last `refresh()`.
+///
+/// Reported instead of silently skipping the file: a typo in a unit file must be
+/// visible to the operator (`runr list-units`, `runr daemon-reload`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitLoadError {
+    /// Unit name (file name without extension).
+    pub name: UnitName,
+    /// `service`, `timer` or `cgroup`.
+    pub kind: &'static str,
+    /// The file the error refers to.
+    pub path: PathBuf,
+    /// Human-readable reason.
+    pub error: String,
+    /// The unit was loaded before and its last valid configuration stays in effect.
+    pub previous_kept: bool,
+}
+
 /// Timer runtime state (runtime flag, not a part of config).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display, EnumString, Serialize, Deserialize)]
 #[strum(serialize_all = "PascalCase")]
@@ -44,16 +63,48 @@ pub struct TimerStatus {
     pub target_service: UnitName,
 }
 
+/// What became of one firing of a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerRunOutcome {
+    /// The target service was started.
+    Started,
+    /// Nothing was started: the target service was still running from its
+    /// previous start.
+    Skipped,
+    /// The target service could not be started.
+    Failed,
+}
+
 /// Record of a single timer run.
+///
+/// It tells what became of the *start* of the service, not how the service
+/// ended: look at the state of the service for that.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimerRunRecord {
     pub timer_name: UnitName,
     pub service_name: UnitName,
     pub fired_at: DateTime<Utc>,
-    /// Whether the service start was successful.
+    /// No error occurred: the service was started, or the start was skipped
+    /// because it was still running.
     pub success: bool,
     /// Error message if service start failed.
     pub error: Option<String>,
+    /// What became of this firing. Missing in records of older versions, where
+    /// a skipped start was recorded as a successful one.
+    #[serde(default)]
+    pub outcome: Option<TimerRunOutcome>,
+}
+
+impl TimerRunRecord {
+    /// What became of the firing, also for a record of an older version.
+    pub fn outcome(&self) -> TimerRunOutcome {
+        self.outcome.unwrap_or(if self.success {
+            TimerRunOutcome::Started
+        } else {
+            TimerRunOutcome::Failed
+        })
+    }
 }
 
 /// Minimal in-memory data model convenient for repository implementations.
@@ -192,6 +243,14 @@ pub trait UnitRepository: Send + Sync {
     /// Get history of timer runs.
     async fn get_timer_history(&self, _timer_name: &str) -> Result<Vec<TimerRunRecord>> {
         Ok(vec![])
+    }
+
+    /// Unit files that could not be loaded by the last `refresh()`.
+    ///
+    /// For a unit that had been loaded before, the last valid configuration stays
+    /// in effect (`UnitLoadError::previous_kept`).
+    async fn load_errors(&self) -> Result<Vec<UnitLoadError>> {
+        Ok(Vec::new())
     }
 
     /// Set the Autostart field for a unit file on disk.

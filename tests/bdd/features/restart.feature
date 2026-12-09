@@ -99,3 +99,22 @@ Feature: Restart policy behavior
     And I trigger a units refresh
     Then the service "restart-on-failure-term" status should be "Failed"
     And the service "restart-on-failure-term" restart count should be 0
+
+  Scenario: Stop on a failed service keeps it stopped
+    # The start keeps failing (binary does not exist): with Restart=always the
+    # service is retried after RestartSec. A stop has to stick.
+    Given a running supervisor
+    When I add a service file "failed-stop.service" with:
+      """
+      [Service]
+      ExecStart=/non/existent/binary
+      Restart=always
+      RestartSec=1s
+      Autostart=yes
+      """
+    And I trigger a units refresh
+    Then the service "failed-stop" restart count should be at least 1
+    When I stop the service "failed-stop"
+    Then the service "failed-stop" status should be "Stopped"
+    And I wait for 4 seconds
+    Then the service "failed-stop" status should be "Stopped"

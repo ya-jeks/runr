@@ -13,6 +13,7 @@ Feature: Forking service zombie reaping
       ExecStart=sleep 10
       PIDFile=/tmp/forking-zombie.pid
       TimeoutStartSec=1s
+      Restart=no
       Autostart=yes
       """
     And I trigger a units refresh

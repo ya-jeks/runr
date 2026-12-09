@@ -70,13 +70,21 @@ impl LocalSupervisor {
             let mut stdout_buf = [0; 1024];
             let mut stderr_buf = [0; 1024];
 
-            loop {
+            // Stop reading a stream once it reached EOF: `read()` returns Ok(0)
+            // immediately at EOF, and looping over it spun a worker thread at
+            // 100% CPU for the rest of every scenario.
+            let (mut stdout_open, mut stderr_open) = (true, true);
+            while stdout_open || stderr_open {
                 tokio::select! {
-                    res = stdout_reader.read(&mut stdout_buf) => {
-                        let _ = handle_io_result(res, &stdout_buf, is_debug, &output_clone, false);
+                    res = stdout_reader.read(&mut stdout_buf), if stdout_open => {
+                        stdout_open =
+                            handle_io_result(res, &stdout_buf, is_debug, &output_clone, false)
+                                .is_ok();
                     }
-                    res = stderr_reader.read(&mut stderr_buf) => {
-                        let _ = handle_io_result(res, &stderr_buf, is_debug, &output_clone, true);
+                    res = stderr_reader.read(&mut stderr_buf), if stderr_open => {
+                        stderr_open =
+                            handle_io_result(res, &stderr_buf, is_debug, &output_clone, true)
+                                .is_ok();
                     }
                 }
             }

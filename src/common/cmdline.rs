@@ -113,11 +113,22 @@ pub fn expand_env_vars(input: &str, env: &BTreeMap<String, String>) -> String {
 }
 
 /// A simple command-line parser supporting whitespace, single/double quotes,
-/// and basic escaping inside double quotes. Not a full POSIX shell parser,
-/// but it covers typical cases like `/bin/sh -c " ... "`.
+/// and backslash escapes. Not a full POSIX shell parser, but it covers typical
+/// cases like `/bin/sh -c " ... "`.
+///
+/// Quoting follows the rules of a shell:
+/// - An empty quoted argument (`""`) is an argument. It used to be dropped and
+///   every argument after it moved one position to the left.
+/// - Outside quotes `\<char>` is a literal `<char>`: `a\ b` is one word.
+/// - Inside double quotes a backslash only escapes `"`, `\`, `$` and `` ` ``.
+///   Before any other character both stay, so `printf '%s\n'` reaches the
+///   command as written. The backslash used to be dropped in front of every
+///   character inside double quotes.
 pub fn parse_command_line(input: &str) -> Result<Vec<String>> {
     let mut args: Vec<String> = Vec::new();
     let mut cur = String::new();
+    // The current argument has begun, even if it is empty so far (`""`).
+    let mut has_arg = false;
     let mut chars = input.chars().peekable();
     #[derive(PartialEq)]
     enum State {
@@ -131,17 +142,27 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>> {
         match st {
             State::Normal => match ch {
                 ' ' | '\t' | '\n' => {
-                    if !cur.is_empty() {
+                    if has_arg {
                         args.push(std::mem::take(&mut cur));
+                        has_arg = false;
                     }
                 }
                 '\'' => {
                     st = State::InSingle;
+                    has_arg = true;
                 }
                 '"' => {
                     st = State::InDouble;
+                    has_arg = true;
                 }
-                _ => cur.push(ch),
+                '\\' => {
+                    has_arg = true;
+                    unescape(&mut chars, false, &mut cur);
+                }
+                _ => {
+                    cur.push(ch);
+                    has_arg = true;
+                }
             },
             State::InSingle => {
                 if ch == '\'' {
@@ -150,39 +171,17 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>> {
                     cur.push(ch);
                 }
             }
-            State::InDouble => {
-                if ch == '"' {
-                    st = State::Normal;
-                } else if ch == '\\' {
-                    // Support simple sequences inside double quotes: \" → ", \\ → \
-                    match chars.peek().copied() {
-                        Some('"') => {
-                            chars.next();
-                            cur.push('"');
-                        }
-                        Some('\\') => {
-                            chars.next();
-                            cur.push('\\');
-                        }
-                        Some(c) => {
-                            chars.next();
-                            cur.push(c);
-                        }
-                        None => {
-                            // trailing backslash inside double quotes
-                            cur.push('\\');
-                        }
-                    }
-                } else {
-                    cur.push(ch);
-                }
-            }
+            State::InDouble => match ch {
+                '"' => st = State::Normal,
+                '\\' => unescape(&mut chars, true, &mut cur),
+                _ => cur.push(ch),
+            },
         }
     }
 
     match st {
         State::Normal => {
-            if !cur.is_empty() {
+            if has_arg {
                 args.push(cur);
             }
         }
@@ -190,6 +189,36 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>> {
         State::InDouble => bail!("unclosed double quote in ExecStart"),
     }
     Ok(args)
+}
+
+/// Appends what the character after a backslash stands for to `out`.
+///
+/// Outside double quotes every `\<char>` is a literal `<char>`. Inside double
+/// quotes only `"`, `\`, `$` and `` ` `` are escaped; the backslash in front of
+/// any other character is an ordinary one.
+fn unescape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    in_double_quotes: bool,
+    out: &mut String,
+) {
+    match chars.next() {
+        // A backslash at the very end has nothing to escape.
+        None => out.push('\\'),
+        // A line continuation: nothing is added.
+        Some('\n') => {}
+        Some(c @ ('"' | '\\' | '$' | '`')) => {
+            if in_double_quotes && matches!(c, '$' | '`') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        Some(c) => {
+            if in_double_quotes {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +385,66 @@ mod tests {
         assert_eq!(v[0], "sh");
         assert_eq!(v[1], "-c");
         assert!(v[2].contains("echo \"hi\"; echo 'x'"));
+    }
+
+    #[test]
+    fn should_keep_empty_quoted_arguments() {
+        // Each of them used to vanish, moving the following arguments forward.
+        assert_eq!(
+            parse_command_line("/bin/app \"\" --flag").unwrap(),
+            vec!["/bin/app", "", "--flag"]
+        );
+        assert_eq!(
+            parse_command_line("/bin/app '' x").unwrap(),
+            vec!["/bin/app", "", "x"]
+        );
+        assert_eq!(
+            parse_command_line("/bin/app \"\"").unwrap(),
+            vec!["/bin/app", ""]
+        );
+        assert!(parse_command_line("\"").is_err());
+    }
+
+    #[test]
+    fn should_not_create_arguments_out_of_whitespace() {
+        assert_eq!(
+            parse_command_line("/bin/app  x").unwrap(),
+            vec!["/bin/app", "x"]
+        );
+        assert_eq!(parse_command_line("   ").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn should_keep_a_backslash_that_escapes_nothing_inside_double_quotes() {
+        // The backslash used to be dropped: the command got `printf '%sn'`.
+        assert_eq!(
+            parse_command_line("sh -c \"printf '%s\\n' a\\tb\"").unwrap(),
+            vec!["sh", "-c", "printf '%s\\n' a\\tb"]
+        );
+        assert_eq!(
+            parse_command_line("grep \"[0-9]\\+\" file").unwrap(),
+            vec!["grep", "[0-9]\\+", "file"]
+        );
+    }
+
+    #[test]
+    fn should_escape_only_shell_specials_inside_double_quotes() {
+        // What a shell passes on for this input.
+        assert_eq!(
+            parse_command_line("sh -c \"echo \\\"q\\\" \\\\ \\$x \\`y\\`\"").unwrap(),
+            vec!["sh", "-c", "echo \"q\" \\ \\$x \\`y\\`"]
+        );
+        // A backslash at the very end has nothing to escape and stays.
+        assert_eq!(parse_command_line("echo a\\").unwrap(), vec!["echo", "a\\"]);
+    }
+
+    #[test]
+    fn should_treat_a_backslash_outside_quotes_as_an_escape() {
+        // Like in a shell: `a\ b` is one word, the others are literal.
+        assert_eq!(
+            parse_command_line("echo a\\ b \\\"q\\\" x\\\\y").unwrap(),
+            vec!["echo", "a b", "\"q\"", "x\\y"]
+        );
     }
 
     #[test]

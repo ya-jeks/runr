@@ -277,8 +277,9 @@ async fn handle_reload(client: &RunrClient, name: &str) -> Result<()> {
 async fn handle_kill(client: &RunrClient, name: &str, signal: &str) -> Result<()> {
     let service_name = normalize_unit_name(name);
     let sig = parse_signal_str(signal)?;
+    // systemd's `systemctl kill` addresses all processes of the unit by default.
     let ack = client
-        .kill_service(service_name, sig, KillScope::Main)
+        .kill_service(service_name, sig, KillScope::Group)
         .await?;
     client.wait_action(&ack.action_id).await?;
     Ok(())

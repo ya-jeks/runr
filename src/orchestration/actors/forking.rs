@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -8,7 +8,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use anyhow::Result;
-use chrono::TimeDelta;
 use tracing::{debug, error, info, warn};
 
 // Constants for forking service timeouts and intervals
@@ -17,23 +16,25 @@ const ALIVE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 use crate::common::DEFAULT_TIMEOUT;
 use crate::common::env::get_proc_root;
+use crate::common::proc::ProcessMark;
 #[cfg(target_os = "linux")]
 use crate::common::proc::find_pids_in_process_group;
-use crate::common::proc::{read_proc_cmdline, read_proc_state};
 use crate::config::service::{KillMode, LogSection, RestartPolicy, ServiceSection};
 use crate::log_collector::prefix_sink::DynamicPrefixContext;
 use crate::log_collector::service::log_section_to_config;
 use crate::orchestration::actors::ServiceHandle;
 use crate::orchestration::actors::common::{
-    InternalMsg, cleanup_child_and_log, cleanup_child_and_log_with_kill_mode,
-    compute_restart_decision, is_process_alive, read_pid_file, run_exec_start_pre, signal_process,
-    spawn_forking_exec_start,
+    InternalMsg, RestartTimer, apply_start_failure, cancel_restart, cleanup_child_and_log,
+    cleanup_child_and_log_with_kill_mode, compute_restart_decision, is_process_alive,
+    read_pid_file, run_exec_start_pre, schedule_restart, signal_process, signal_process_group,
+    spawn_forking_exec_start, wait_for_group_exit,
 };
 use crate::orchestration::actors::core::ServiceActorCore;
 use crate::orchestration::domain::{ServiceCommand, ServiceEvent, ServiceState};
 use crate::orchestration::process::runner::{
     ChildHandle, ExitStatus, ProcessRunner, ProcessSignal,
 };
+use crate::orchestration::process::runner_unix::ReaperRegistry;
 use crate::orchestration::time::{SystemTimeProvider, TimeProvider};
 
 /// Forking service actor implementation (Type=forking).
@@ -45,9 +46,10 @@ use crate::orchestration::time::{SystemTimeProvider, TimeProvider};
 /// ## PID Reuse Protection
 ///
 /// To protect against PID reuse (where a different process gets the same PID
-/// after the original process exits), we store the command line of the process
-/// when it starts. During alive checks, we compare the current cmdline with
-/// the expected one. If they differ, we know the PID has been reused.
+/// after the original process exits), we take the mark of the daemon
+/// ([`ProcessMark`]: its start time) when it is found. During alive checks, and
+/// before anything is sent to its PID, we check that the PID still belongs to
+/// that process.
 ///
 /// ## Exit Status Limitations
 ///
@@ -66,9 +68,13 @@ pub struct ForkingServiceActor {
     // PID file path for forking services
     pid_file: Option<PathBuf>,
 
-    // Expected command line of the forked process (for PID reuse protection)
-    // Stored when the process starts, compared during alive checks
-    expected_cmdline: Option<String>,
+    // What tells the daemon apart from a later process with the same PID.
+    // Taken when the daemon is found, checked during alive checks and before a
+    // signal is sent to its PID.
+    daemon_mark: ProcessMark,
+
+    // Where to look for the daemon instead of `/proc` (see `set_proc_root`).
+    proc_root_override: Option<Arc<Path>>,
 
     // Process group ID for tracking when PIDFile is not configured
     // The PGID is the PID of the initial ExecStart process (process group leader)
@@ -92,6 +98,9 @@ pub struct ForkingServiceActor {
 
     // dynamic prefix context for %p and %R placeholders
     prefix_ctx: Option<Arc<DynamicPrefixContext>>,
+
+    // timer of a pending automatic restart (service is in Backoff meanwhile)
+    restart_timer: RestartTimer,
 }
 
 impl ForkingServiceActor {
@@ -157,7 +166,8 @@ impl ForkingServiceActor {
             core,
             log,
             pid_file,
-            expected_cmdline: None,
+            daemon_mark: ProcessMark::default(),
+            proc_root_override: None,
             pgid: None,
             last_known_pid: None,
             cmd_rx,
@@ -167,6 +177,78 @@ impl ForkingServiceActor {
             child: None,
             log_handle: None,
             prefix_ctx: None,
+            restart_timer: None,
+        }
+    }
+
+    /// Exit status of the daemon process. When runr is the daemon's parent (it is
+    /// a subreaper, so orphans are reparented to it) the status is recovered from
+    /// the zombie reaper; otherwise it is unknown.
+    fn daemon_exit_status(pid: i32) -> ExitStatus {
+        ReaperRegistry::global()
+            .reap_or_take(pid)
+            .unwrap_or(ExitStatus {
+                code: None,
+                signal: None,
+            })
+    }
+
+    /// Whether the PID of the daemon belongs to a different process now: the
+    /// daemon exited and its PID was given out again. `false` when it cannot be
+    /// told (there is no `/proc`).
+    fn pid_was_reused(&self, pid: i32) -> bool {
+        self.daemon_mark.matches(pid, self.proc_root()) == Some(false)
+    }
+
+    /// Looks for the daemon in `root` instead of `/proc` (`RUNR_PROC_DIR`).
+    ///
+    /// For tests: this is how a daemon gets a start time and a command line of
+    /// the test's choice, also where there is no `/proc` (macOS).
+    pub fn set_proc_root(&mut self, root: impl Into<PathBuf>) {
+        self.proc_root_override = Some(Arc::from(root.into().as_path()));
+    }
+
+    fn proc_root(&self) -> Arc<Path> {
+        self.proc_root_override
+            .clone()
+            .unwrap_or_else(|| Arc::from(get_proc_root().as_path()))
+    }
+
+    /// Forgets the daemon when its PID belongs to a different process now.
+    ///
+    /// The daemon exited and its PID was given out again. That process must not
+    /// get the signals meant for the daemon, and it is not an ancestor to look
+    /// for processes of the service that left their group either.
+    fn forget_reused_daemon_pid(&mut self) {
+        if let Some(pid) = self.core.pid
+            && self.pid_was_reused(pid)
+        {
+            warn!(service=%self.core.name, pid, "PID of the daemon belongs to another process; nothing is sent to it");
+            self.forget_daemon_pid();
+            self.daemon_mark = ProcessMark::default();
+            if self.last_known_pid == Some(pid) {
+                self.last_known_pid = None;
+            }
+        }
+    }
+
+    /// Starts the service and applies the restart policy when the start command
+    /// itself cannot be built (bad environment file, unknown user, ...).
+    async fn start(&mut self) {
+        if let Err(e) = self.do_start().await {
+            apply_start_failure(
+                &mut self.core,
+                &mut self.restart_timer,
+                format!("cannot start service: {e}"),
+            )
+            .await;
+        }
+    }
+
+    /// Stops tracking the daemon PID: its exit status is no longer needed.
+    fn forget_daemon_pid(&mut self) {
+        if let Some(pid) = self.core.pid.take() {
+            ReaperRegistry::global().unregister(pid);
         }
     }
 
@@ -180,8 +262,10 @@ impl ForkingServiceActor {
         ) {
             return Ok(());
         }
+        // Starting now: a restart that was scheduled for later is no longer needed.
+        cancel_restart(&mut self.core, &mut self.restart_timer);
 
-        warn!(service=%self.core.name, state=?self.core.state, "starting forking service");
+        info!(service=%self.core.name, state=?self.core.state, "starting forking service");
         self.core.publish_state(ServiceState::Starting);
 
         // Build runtime env for ExecStartPre (LAST_PID from previous run if available)
@@ -198,7 +282,7 @@ impl ForkingServiceActor {
                 (false, exec_start_pre.as_str())
             };
 
-            warn!(service=%self.core.name, command=%cmd, ignore_errors=ignore_err, "running ExecStartPre");
+            info!(service=%self.core.name, command=%cmd, ignore_errors=ignore_err, "running ExecStartPre");
             // mk_spawn_spec_with_runtime_env now handles expand_env_vars internally
             let spec = self
                 .core
@@ -229,7 +313,7 @@ impl ForkingServiceActor {
         let spec = self
             .core
             .mk_spawn_spec_with_runtime_env(&self.core.service.exec_start, &runtime_env)?;
-        warn!(service=%self.core.name, command=?spec.argv, "spawning ExecStart for forking service");
+        info!(service=%self.core.name, command=?spec.argv, "spawning ExecStart for forking service");
         let runner = self.core.runner.clone();
         let tx = self.internal_tx.clone();
         let timeout = self.core.timeout_start.unwrap_or(DEFAULT_TIMEOUT);
@@ -281,13 +365,22 @@ impl ForkingServiceActor {
     /// First runs ExecStop if configured, then sends SIGTERM to the forked PID.
     /// If the process doesn't exit within kill_timeout, sends SIGKILL.
     pub async fn do_stop(&mut self) -> Result<()> {
-        if !matches!(
-            self.core.state,
-            ServiceState::Running | ServiceState::Starting
-        ) {
-            return Ok(());
+        // A stop always cancels a pending automatic restart.
+        cancel_restart(&mut self.core, &mut self.restart_timer);
+        match self.core.state {
+            ServiceState::Running | ServiceState::Starting => {}
+            ServiceState::Failed | ServiceState::Backoff => {
+                // Nothing to signal. The stop resets the service so that it stays
+                // down instead of being restarted or reported as failed.
+                info!(service=%self.core.name, state=?self.core.state, "resetting service to Stopped");
+                self.forget_daemon_pid();
+                self.pgid = None;
+                self.core.publish_state(ServiceState::Stopped);
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
-        warn!(service=%self.core.name, state=?self.core.state, "stopping forking service");
+        info!(service=%self.core.name, state=?self.core.state, "stopping forking service");
         self.core.publish_state(ServiceState::Stopping);
 
         // Run ExecStop if configured
@@ -310,7 +403,7 @@ impl ForkingServiceActor {
                 .mk_spawn_spec_with_runtime_env(exec_stop, &runtime_env)
             {
                 Ok(spec) if !spec.argv.is_empty() => {
-                    warn!(service=%self.core.name, command=?spec.argv, "running ExecStop");
+                    info!(service=%self.core.name, command=?spec.argv, "running ExecStop");
                     let runner = self.core.runner.clone();
                     let timeout = self.core.kill_timeout;
                     match runner.spawn(spec) {
@@ -334,6 +427,11 @@ impl ForkingServiceActor {
             }
         }
 
+        // The daemon may have exited a moment ago and its PID may belong to a
+        // different process now. That one must not get the signals meant for the
+        // daemon: the rest of the process group (if any) is still stopped.
+        self.forget_reused_daemon_pid();
+
         // Send SIGTERM to the forked process or process group
         let kill_mode = self.core.service.kill_mode;
         if let Some(pid) = self.core.pid {
@@ -343,19 +441,19 @@ impl ForkingServiceActor {
                 KillMode::ControlGroup => {
                     // Signal the entire process group if we have PGID, otherwise just the PID
                     if let Some(pgid) = self.pgid {
-                        warn!(service=%self.core.name, pgid=pgid, "sending SIGTERM to process group");
-                        unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                        info!(service=%self.core.name, pgid=pgid, "sending SIGTERM to process group");
+                        signal_process_group(pgid, pid, libc::SIGTERM);
                     } else {
-                        warn!(service=%self.core.name, pid=pid, "sending SIGTERM to forked process (no PGID)");
+                        info!(service=%self.core.name, pid=pid, "sending SIGTERM to forked process (no PGID)");
                         let _ = signal_process(pid, libc::SIGTERM);
                     }
                 }
                 KillMode::Mixed | KillMode::Process => {
-                    warn!(service=%self.core.name, pid=pid, "sending SIGTERM to main process only");
+                    info!(service=%self.core.name, pid=pid, "sending SIGTERM to main process only");
                     let _ = signal_process(pid, libc::SIGTERM);
                 }
                 KillMode::None => {
-                    warn!(service=%self.core.name, pid=pid, "KillMode=none, skipping SIGTERM");
+                    info!(service=%self.core.name, pid=pid, "KillMode=none, skipping SIGTERM");
                 }
             }
 
@@ -364,7 +462,9 @@ impl ForkingServiceActor {
             let mut exited = false;
 
             while tokio::time::Instant::now() < deadline {
-                if !is_process_alive(pid) {
+                // A reused PID keeps the process "alive": the daemon is gone all
+                // the same, and must not get a SIGKILL meant for it.
+                if !is_process_alive(pid) || self.pid_was_reused(pid) {
                     exited = true;
                     break;
                 }
@@ -382,7 +482,7 @@ impl ForkingServiceActor {
                         // ControlGroup, Mixed, None — SIGKILL the entire group as safety net
                         if let Some(pgid) = self.pgid {
                             warn!(service=%self.core.name, pgid=pgid, "stop timeout reached, sending SIGKILL to process group");
-                            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                            signal_process_group(pgid, pid, libc::SIGKILL);
                         } else {
                             warn!(service=%self.core.name, pid=pid, "stop timeout reached, sending SIGKILL to forked process (no PGID)");
                             let _ = signal_process(pid, libc::SIGKILL);
@@ -391,6 +491,24 @@ impl ForkingServiceActor {
                 }
                 // Wait a bit for SIGKILL to take effect
                 tokio::time::sleep(PID_POLL_INTERVAL).await;
+            }
+
+            // The daemon is gone, but the rest of its process group (backends,
+            // helper processes) may still be shutting down after their SIGTERM:
+            // they get what is left of the stop timeout instead of a SIGKILL the
+            // moment the main PID disappears.
+            if exited
+                && !matches!(kill_mode, KillMode::Process)
+                && let Some(pgid) = self.pgid
+            {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !wait_for_group_exit(pgid, remaining).await {
+                    warn!(
+                        service=%self.core.name,
+                        pgid,
+                        "processes of the group are still alive after the stop timeout"
+                    );
+                }
             }
 
             // Emit Exited event
@@ -416,21 +534,25 @@ impl ForkingServiceActor {
             // SIGTERM phase: depends on KillMode
             match kill_mode {
                 KillMode::ControlGroup => {
-                    warn!(service=%self.core.name, pgid=pgid, "sending SIGTERM to process group");
-                    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                    info!(service=%self.core.name, pgid=pgid, "sending SIGTERM to process group");
+                    signal_process_group(pgid, self.last_known_pid.unwrap_or(pgid), libc::SIGTERM);
                 }
                 KillMode::Mixed | KillMode::Process => {
                     // Try to signal only the main process via last_known_pid
                     if let Some(l_pid) = self.last_known_pid {
-                        warn!(service=%self.core.name, pid=l_pid, "sending SIGTERM to last known PID");
+                        info!(service=%self.core.name, pid=l_pid, "sending SIGTERM to last known PID");
                         let _ = signal_process(l_pid, libc::SIGTERM);
                     } else {
-                        warn!(service=%self.core.name, pgid=pgid, "no last known PID, falling back to SIGTERM on process group");
-                        unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                        info!(service=%self.core.name, pgid=pgid, "no last known PID, falling back to SIGTERM on process group");
+                        signal_process_group(
+                            pgid,
+                            self.last_known_pid.unwrap_or(pgid),
+                            libc::SIGTERM,
+                        );
                     }
                 }
                 KillMode::None => {
-                    warn!(service=%self.core.name, pgid=pgid, "KillMode=none, skipping SIGTERM");
+                    info!(service=%self.core.name, pgid=pgid, "KillMode=none, skipping SIGTERM");
                 }
             }
 
@@ -441,7 +563,7 @@ impl ForkingServiceActor {
             while tokio::time::Instant::now() < deadline {
                 #[cfg(target_os = "linux")]
                 {
-                    let proc_root = get_proc_root();
+                    let proc_root = self.proc_root();
                     if find_pids_in_process_group(pgid, &proc_root).is_empty() {
                         exited = true;
                         break;
@@ -471,12 +593,20 @@ impl ForkingServiceActor {
                             let _ = signal_process(l_pid, libc::SIGKILL);
                         } else {
                             warn!(service=%self.core.name, pgid=pgid, "stop timeout reached, no last known PID, sending SIGKILL to process group");
-                            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                            signal_process_group(
+                                pgid,
+                                self.last_known_pid.unwrap_or(pgid),
+                                libc::SIGKILL,
+                            );
                         }
                     }
                     _ => {
                         warn!(service=%self.core.name, pgid=pgid, "stop timeout reached, sending SIGKILL to process group");
-                        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                        signal_process_group(
+                            pgid,
+                            self.last_known_pid.unwrap_or(pgid),
+                            libc::SIGKILL,
+                        );
                     }
                 }
                 // Wait a bit for SIGKILL to take effect
@@ -511,7 +641,7 @@ impl ForkingServiceActor {
         )
         .await;
 
-        self.core.pid = None;
+        self.forget_daemon_pid();
         self.pgid = None;
         self.last_known_pid = None;
         self.core.last_known_pid = None; // Clear on explicit stop
@@ -520,11 +650,22 @@ impl ForkingServiceActor {
     }
 
     /// Kills the forking service immediately with SIGKILL.
-    async fn do_kill(&mut self) -> Result<()> {
+    /// Stops the daemon immediately with SIGKILL; it is not restarted.
+    ///
+    /// With `main_only` only the daemon itself is killed and its child processes
+    /// are left alone, otherwise the whole process group goes.
+    async fn do_kill(&mut self, main_only: bool) -> Result<()> {
         if self.core.state == ServiceState::Stopped {
             return Ok(());
         }
-        warn!(service=%self.core.name, state=?self.core.state, "killing forking service (SIGKILL)");
+        // Killing a service also cancels a pending automatic restart.
+        cancel_restart(&mut self.core, &mut self.restart_timer);
+        info!(
+            service = %self.core.name,
+            state = ?self.core.state,
+            main_only,
+            "killing forking service (SIGKILL)"
+        );
         if self.core.state != ServiceState::Stopping {
             self.core.publish_state(ServiceState::Stopping);
         }
@@ -532,15 +673,28 @@ impl ForkingServiceActor {
         let mut signal_sent = false;
         let mut target_pid = None;
 
-        if let Some(pid) = self.core.pid {
-            warn!(service=%self.core.name, pid=pid, "sending SIGKILL to forked process");
+        // The PID of the daemon must not have been given to another process.
+        self.forget_reused_daemon_pid();
+        let daemon_pid = self.core.pid;
+        if let Some(pid) = daemon_pid {
+            info!(service=%self.core.name, pid=pid, "sending SIGKILL to forked process");
             let _ = signal_process(pid, libc::SIGKILL);
             target_pid = Some(pid);
             signal_sent = true;
         } else if let Some(pgid) = self.pgid {
-            warn!(service=%self.core.name, pgid=pgid, "sending SIGKILL to process group");
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            signal_sent = true;
+            if main_only {
+                // Without a PID file the group is all we know about: the best
+                // approximation of "main" is the last known living process.
+                if let Some(l_pid) = self.last_known_pid {
+                    info!(service=%self.core.name, pid=l_pid, "sending SIGKILL to last known PID");
+                    let _ = signal_process(l_pid, libc::SIGKILL);
+                    signal_sent = true;
+                }
+            } else {
+                info!(service=%self.core.name, pgid=pgid, "sending SIGKILL to process group");
+                signal_process_group(pgid, self.last_known_pid.unwrap_or(pgid), libc::SIGKILL);
+                signal_sent = true;
+            }
         }
 
         if signal_sent {
@@ -564,8 +718,18 @@ impl ForkingServiceActor {
                 .await;
         }
 
-        self.core.pid = None;
-        cleanup_child_and_log(&mut self.child, &mut self.log_handle).await;
+        self.forget_daemon_pid();
+        self.pgid = None;
+        cleanup_child_and_log_with_kill_mode(
+            &mut self.child,
+            &mut self.log_handle,
+            if main_only {
+                KillMode::Process
+            } else {
+                KillMode::ControlGroup
+            },
+        )
+        .await;
         self.core.publish_state(ServiceState::Stopped);
         Ok(())
     }
@@ -574,6 +738,13 @@ impl ForkingServiceActor {
     /// Runs ExecReload if configured, otherwise sends SIGHUP to the forked process.
     pub async fn do_reload(&mut self) -> Result<()> {
         if self.core.state != ServiceState::Running {
+            return Ok(());
+        }
+        if let Some(pid) = self.core.pid
+            && self.pid_was_reused(pid)
+        {
+            // Nothing is left to reload, and the PID is somebody else's now.
+            warn!(service=%self.core.name, pid=pid, "PID of the daemon belongs to another process; reload skipped");
             return Ok(());
         }
 
@@ -593,7 +764,7 @@ impl ForkingServiceActor {
                 .mk_spawn_spec_with_runtime_env(exec_reload, &runtime_env)
             {
                 Ok(spec) if !spec.argv.is_empty() => {
-                    warn!(service=%self.core.name, command=?spec.argv, "reloading forking service via ExecReload");
+                    info!(service=%self.core.name, command=?spec.argv, "reloading forking service via ExecReload");
                     let runner = self.core.runner.clone();
                     tokio::spawn(async move {
                         match runner.spawn(spec) {
@@ -614,7 +785,7 @@ impl ForkingServiceActor {
         } else {
             // Default behavior: send SIGHUP to the forked process
             if let Some(pid) = self.core.pid {
-                warn!(service=%self.core.name, pid=pid, "reloading forking service via SIGHUP");
+                info!(service=%self.core.name, pid=pid, "reloading forking service via SIGHUP");
                 let _ = signal_process(pid, libc::SIGHUP);
             }
         }
@@ -634,14 +805,21 @@ impl ForkingServiceActor {
                 status,
             })
             .await;
-        self.core.pid = None;
+        self.forget_daemon_pid();
+        self.daemon_mark = ProcessMark::default();
         self.last_known_pid = None;
+        self.pgid = None;
         // Don't clear self.core.last_known_pid here, it's used for the next ExecStart's LAST_PID
 
         // Clean up the initial child if it's still around
         cleanup_child_and_log(&mut self.child, &mut self.log_handle).await;
+        self.finish_exit(status, "forking service exited").await;
+    }
 
-        // Handle restart policy using common function
+    /// Applies the restart policy to a daemon exit: schedules an automatic
+    /// restart (the actor loop keeps processing commands meanwhile) or moves the
+    /// service to its terminal state.
+    async fn finish_exit(&mut self, status: ExitStatus, reason: &str) {
         let decision = compute_restart_decision(&self.core.restart_policy, &status, false);
 
         // Handle halt request
@@ -658,28 +836,9 @@ impl ForkingServiceActor {
         }
 
         if decision.should_restart {
-            self.core.restarts = self.core.restarts.saturating_add(1);
-            if let Some(ctx) = &self.prefix_ctx {
-                ctx.restarts.store(self.core.restarts, Ordering::Relaxed);
-            }
-            self.core.publish_state(ServiceState::Backoff);
-            let after = self.core.restart_sec;
-            warn!(service=%self.core.name, status=?status, restarts=self.core.restarts, after=?after, policy=?self.core.restart_policy, "forking service exited, restarting");
-            self.core.next_restart_at =
-                Some(self.core.time.now_utc() + TimeDelta::milliseconds(after.as_millis() as i64));
-            let _ = self
-                .core
-                .event_tx
-                .send(ServiceEvent::RestartScheduled {
-                    name: self.core.name.clone(),
-                    after_ms: after.as_millis() as u64,
-                })
-                .await;
-            tokio::time::sleep(after).await;
-            self.core.next_restart_at = None;
-            let _ = self.do_start().await;
+            schedule_restart(&mut self.core, &mut self.restart_timer, reason);
         } else {
-            warn!(service=%self.core.name, status=?status, new_state=?decision.new_state, policy=?self.core.restart_policy, "forking service exited, transitioning to new state");
+            info!(service=%self.core.name, status=?status, new_state=?decision.new_state, policy=?self.core.restart_policy, "forking service exited, transitioning to new state");
             self.core.publish_state(decision.new_state);
         }
     }
@@ -703,18 +862,7 @@ impl ForkingServiceActor {
     async fn handle_command(&mut self, cmd: ServiceCommand) -> CommandResult {
         match cmd {
             ServiceCommand::Start => {
-                if let Err(e) = self.do_start().await {
-                    error!(error=%e, "start failed");
-                    self.core.publish_state(ServiceState::Failed);
-                    let _ = self
-                        .core
-                        .event_tx
-                        .send(ServiceEvent::Failed {
-                            name: self.core.name.clone(),
-                            error: e.to_string(),
-                        })
-                        .await;
-                }
+                self.start().await;
                 CommandResult {
                     flow: ControlFlow::Continue(()),
                     reset_waiting: None,
@@ -748,7 +896,14 @@ impl ForkingServiceActor {
                 }
             }
             ServiceCommand::Kill => {
-                self.do_kill().await.ok();
+                self.do_kill(false).await.ok();
+                CommandResult {
+                    flow: ControlFlow::Continue(()),
+                    reset_waiting: Some(false),
+                }
+            }
+            ServiceCommand::KillMain => {
+                self.do_kill(true).await.ok();
                 CommandResult {
                     flow: ControlFlow::Continue(()),
                     reset_waiting: Some(false),
@@ -757,36 +912,19 @@ impl ForkingServiceActor {
             ServiceCommand::UpdateConfig(new_config) => {
                 let was_failed = self.core.state == ServiceState::Failed;
                 self.core.update_config(*new_config);
-                // If service was Failed and new restart policy allows restart,
-                // schedule a restart so the updated config takes effect immediately
+                // A Failed service whose new restart policy allows it is started again
+                // on reload.
                 if was_failed
                     && matches!(
                         self.core.restart_policy,
                         RestartPolicy::Always | RestartPolicy::OnFailure
                     )
                 {
-                    self.core.restarts = self.core.restarts.saturating_add(1);
-                    if let Some(ctx) = &self.prefix_ctx {
-                        ctx.restarts.store(self.core.restarts, Ordering::Relaxed);
-                    }
-                    self.core.publish_state(ServiceState::Backoff);
-                    let after = self.core.restart_sec;
-                    warn!(service=%self.core.name, restarts=self.core.restarts, after=?after, policy=?self.core.restart_policy, "config updated while Failed, restarting with new policy");
-                    self.core.next_restart_at = Some(
-                        self.core.time.now_utc()
-                            + TimeDelta::milliseconds(after.as_millis() as i64),
+                    schedule_restart(
+                        &mut self.core,
+                        &mut self.restart_timer,
+                        "config updated while Failed",
                     );
-                    let _ = self
-                        .core
-                        .event_tx
-                        .send(ServiceEvent::RestartScheduled {
-                            name: self.core.name.clone(),
-                            after_ms: after.as_millis() as u64,
-                        })
-                        .await;
-                    tokio::time::sleep(after).await;
-                    self.core.next_restart_at = None;
-                    let _ = self.do_start().await;
                 }
                 CommandResult {
                     flow: ControlFlow::Continue(()),
@@ -858,23 +996,25 @@ impl ServiceActor for ForkingServiceActor {
                     match maybe_internal {
                         Some(InternalMsg::ExecStartPreOk) => {
                             if self.core.state == ServiceState::Starting
-                                && let Err(e) = self.spawn_exec_start().await {
-                                    error!(error=%e, "Failed to spawn ExecStart after ExecStartPre");
-                                    self.core.publish_state(ServiceState::Failed);
-                                    let _ = self.core.event_tx.send(ServiceEvent::Failed {
-                                        name: self.core.name.clone(),
-                                        error: e.to_string(),
-                                    }).await;
-                                }
+                                && let Err(e) = self.spawn_exec_start().await
+                            {
+                                apply_start_failure(
+                                    &mut self.core,
+                                    &mut self.restart_timer,
+                                    format!("cannot spawn ExecStart: {e}"),
+                                )
+                                .await;
+                            }
                         }
                         Some(InternalMsg::ExecStartPreErr { error }) => {
                             if self.core.state == ServiceState::Starting {
-                                error!(error=%error, "ExecStartPre failed");
-                                let _ = self.core.event_tx.send(ServiceEvent::Failed {
-                                    name: self.core.name.clone(),
-                                    error,
-                                }).await;
-                                self.core.publish_state(ServiceState::Failed);
+                                // Failed, restarted after RestartSec or halted, depending on Restart=
+                                apply_start_failure(
+                                    &mut self.core,
+                                    &mut self.restart_timer,
+                                    format!("ExecStartPre failed: {error}"),
+                                )
+                                .await;
                             }
                         }
                         Some(InternalMsg::ExecStartOk { pgid }) => {
@@ -905,23 +1045,19 @@ impl ServiceActor for ForkingServiceActor {
                                     }).await;
                                 } else {
                                     // No PIDFile and no PGID - error
-                                    error!(service=%self.core.name, "No PIDFile configured and no PGID available");
-                                    self.core.publish_state(ServiceState::Failed);
-                                    let _ = self.core.event_tx.send(ServiceEvent::Failed {
-                                        name: self.core.name.clone(),
-                                        error: "No PIDFile configured and no PGID available".to_string(),
-                                    }).await;
+                                    apply_start_failure(
+                                        &mut self.core,
+                                        &mut self.restart_timer,
+                                        "No PIDFile configured and no PGID available".to_string(),
+                                    )
+                                    .await;
                                 }
                             }
                         }
                         Some(InternalMsg::SpawnErr { error }) => {
                             if self.core.state == ServiceState::Starting {
-                                error!(error=%error, "ExecStart failed");
-                                self.core.publish_state(ServiceState::Failed);
-                                let _ = self.core.event_tx.send(ServiceEvent::Failed {
-                                    name: self.core.name.clone(),
-                                    error,
-                                }).await;
+                                apply_start_failure(&mut self.core, &mut self.restart_timer, error)
+                                    .await;
                             }
                         }
                         Some(InternalMsg::SpawnOk { child, log_handle, dynamic_ctx }) => {
@@ -946,6 +1082,14 @@ impl ServiceActor for ForkingServiceActor {
                     }
                 }
 
+                // The delay of a pending automatic restart (state Backoff) has elapsed
+                _ = async { self.restart_timer.as_mut().unwrap().await }, if self.restart_timer.is_some() => {
+                    self.restart_timer = None;
+                    self.core.next_restart_at = None;
+                    info!(service=%self.core.name, "restart delay elapsed, starting service");
+                    self.start().await;
+                }
+
                 // Poll PID file when waiting for it
                 _ = pid_poll_interval.tick(), if waiting_for_pid_file => {
                     // Check timeout first
@@ -954,11 +1098,12 @@ impl ServiceActor for ForkingServiceActor {
                             error!(service=%self.core.name, "Timeout waiting for PID file");
                             waiting_for_pid_file = false;
                             pid_file_timeout = None;
-                            self.core.publish_state(ServiceState::Failed);
-                            let _ = self.core.event_tx.send(ServiceEvent::Failed {
-                                name: self.core.name.clone(),
-                                error: "Timeout waiting for PID file".to_string(),
-                            }).await;
+                            apply_start_failure(
+                                &mut self.core,
+                                &mut self.restart_timer,
+                                "Timeout waiting for PID file".to_string(),
+                            )
+                            .await;
                             continue;
                         }
 
@@ -967,28 +1112,18 @@ impl ServiceActor for ForkingServiceActor {
                             // Found PID and process is alive
                             info!(service=%self.core.name, pid=pid, "Found PID from PID file, service is running");
                             self.core.pid = Some(pid);
+                            // When runr is the daemon's parent (subreaper), remember its
+                            // exit status: it is reparented to us when ExecStart exits.
+                            ReaperRegistry::global().register(pid);
                             self.core.last_known_pid = Some(pid);
                             self.last_known_pid = Some(pid);
                             if let Some(ctx) = &self.prefix_ctx {
                                 ctx.pid.store(pid, Ordering::Relaxed);
                             }
 
-                            // Store the cmdline for PID reuse protection
-                            // We read it from /proc/{pid}/cmdline and store it for later comparison
-                            let proc_root = get_proc_root();
-                            match read_proc_cmdline(pid, &proc_root) {
-                                Ok(cmdline) => {
-                                    if let Some(ref cmd) = cmdline {
-                                        info!(service=%self.core.name, pid=pid, cmdline=%cmd, "Stored cmdline for PID reuse protection");
-                                    }
-                                    self.expected_cmdline = cmdline;
-                                }
-                                Err(e) => {
-                                    // Non-fatal: we can still monitor the process, just without PID reuse protection
-                                    warn!(service=%self.core.name, pid=pid, error=%e, "Failed to read cmdline for PID reuse protection");
-                                    self.expected_cmdline = None;
-                                }
-                            }
+                            // Remember what tells the daemon apart from a later
+                            // process that gets the same PID.
+                            self.daemon_mark = ProcessMark::capture(pid, self.proc_root());
 
                             waiting_for_pid_file = false;
                             pid_file_timeout = None;
@@ -1014,11 +1149,8 @@ impl ServiceActor for ForkingServiceActor {
                                 error!(service=%self.core.name, error=%e, "Failed to poll PID file after grace period");
                                 waiting_for_pid_file = false;
                                 pid_file_timeout = None;
-                                self.core.publish_state(ServiceState::Failed);
-                                let _ = self.core.event_tx.send(ServiceEvent::Failed {
-                                    name: self.core.name.clone(),
-                                    error: e.to_string(),
-                                }).await;
+                                apply_start_failure(&mut self.core, &mut self.restart_timer, e.to_string())
+                                    .await;
                             }
                         }
                     }
@@ -1028,7 +1160,7 @@ impl ServiceActor for ForkingServiceActor {
                 _ = alive_check_interval.tick(), if self.core.state == ServiceState::Running && (self.core.pid.is_some() || self.pgid.is_some()) => {
                     if let Some(pid) = self.core.pid {
                         // We have a specific PID (from PIDFile) - check it directly
-                        let proc_root = get_proc_root();
+                        let proc_root = self.proc_root();
 
                         // First check if process exists at all
                         if !is_process_alive(pid) {
@@ -1044,82 +1176,41 @@ impl ServiceActor for ForkingServiceActor {
                                         new_pid=new_pid,
                                         "Daemon restarted with new PID (detected via PIDFile)"
                                     );
+                                    ReaperRegistry::global().unregister(pid);
+                                    ReaperRegistry::global().register(new_pid);
                                     self.core.pid = Some(new_pid);
                                     self.core.last_known_pid = Some(new_pid);
                                     self.last_known_pid = Some(new_pid);
 
-                                    // Update expected cmdline for the new process
-                                    match read_proc_cmdline(new_pid, &proc_root) {
-                                        Ok(cmdline) => {
-                                            if let Some(ref cmd) = cmdline {
-                                                info!(service=%self.core.name, pid=new_pid, cmdline=%cmd, "Updated cmdline for new PID");
-                                            }
-                                            self.expected_cmdline = cmdline;
-                                        }
-                                        Err(e) => {
-                                            warn!(service=%self.core.name, pid=new_pid, error=%e, "Failed to read cmdline for new PID");
-                                            self.expected_cmdline = None;
-                                        }
-                                    }
+                                    self.daemon_mark = ProcessMark::capture(new_pid, &proc_root);
                                     continue;
                                 }
 
-                            warn!(service=%self.core.name, pid=pid, "Forked process exited");
+                            info!(service=%self.core.name, pid=pid, "Forked process exited");
 
-                            // Try to get exit status from /proc/{pid}/stat if process is zombie
-                            // This is a best-effort attempt - zombies are usually reaped quickly
-                            let status = match read_proc_state(pid, &proc_root) {
-                                Ok(Some('Z')) => {
-                                    // Process is zombie - we could potentially read exit status
-                                    // but it's complex and unreliable, so we just note it
-                                    info!(service=%self.core.name, pid=pid, "Process is zombie, exit status unavailable");
-                                    ExitStatus { code: None, signal: None }
-                                }
-                                _ => {
-                                    // Process is gone or in another state
-                                    ExitStatus { code: None, signal: None }
-                                }
-                            };
+                            // Reap the daemon (runr is its parent when it is a subreaper)
+                            // to learn how it exited; otherwise the status is unknown.
+                            let status = Self::daemon_exit_status(pid);
 
-                            self.expected_cmdline = None;
+                            self.daemon_mark = ProcessMark::default();
                             self.handle_forked_exit(status).await;
                             continue;
                         }
 
-                        // Process exists - check for PID reuse by comparing cmdline
-                        if let Some(ref expected) = self.expected_cmdline {
-                            match read_proc_cmdline(pid, &proc_root) {
-                                Ok(Some(current)) => {
-                                    if &current != expected {
-                                        // PID has been reused by a different process!
-                                        warn!(
-                                            service=%self.core.name,
-                                            pid=pid,
-                                            expected_cmdline=%expected,
-                                            current_cmdline=%current,
-                                            "PID reuse detected! Different process is using the same PID"
-                                        );
-
-                                        // Treat this as process exit - the original process is gone
-                                        self.expected_cmdline = None;
-                                        let status = ExitStatus { code: None, signal: None };
-                                        self.handle_forked_exit(status).await;
-                                    }
-                                }
-                                Ok(None) => {
-                                    // cmdline is empty - process might be exiting or it's a kernel thread
-                                    // This is suspicious for a user-space daemon, treat as exit
-                                    warn!(service=%self.core.name, pid=pid, "Process cmdline is empty, treating as exited");
-                                    self.expected_cmdline = None;
-                                    let status = ExitStatus { code: None, signal: None };
-                                    self.handle_forked_exit(status).await;
-                                }
-                                Err(e) => {
-                                    // Error reading cmdline - might be permission issue or process exiting
-                                    // Log but don't treat as fatal - fall back to basic alive check
-                                    warn!(service=%self.core.name, pid=pid, error=%e, "Failed to read cmdline for PID validation");
-                                }
-                            }
+                        // The process exists, but it may be another one: the daemon
+                        // may have exited and its PID may have been given to a new
+                        // process since the last check. (The command line used to be
+                        // compared here: a daemon that changes it with setproctitle()
+                        // was taken for exited.)
+                        if self.pid_was_reused(pid) {
+                            warn!(
+                                service=%self.core.name,
+                                pid=pid,
+                                "PID of the daemon belongs to another process now; the daemon has exited"
+                            );
+                            self.daemon_mark = ProcessMark::default();
+                            let status = Self::daemon_exit_status(pid);
+                            self.handle_forked_exit(status).await;
                         }
                     } else if let Some(pgid) = self.pgid {
                         // No specific PID, but we have PGID - check if any process in the group is alive
@@ -1140,16 +1231,16 @@ impl ServiceActor for ForkingServiceActor {
                         let is_alive = if !is_alive_check {
                             #[cfg(target_os = "linux")]
                             {
-                                let proc_root = get_proc_root();
+                                let proc_root = self.proc_root();
                                 let pids = find_pids_in_process_group(pgid, &proc_root);
                                 if !pids.is_empty() {
                                     // Found living processes in the group - cache one of them
                                     self.last_known_pid = Some(pids[0]);
                                     self.core.last_known_pid = Some(pids[0]);
-                                    warn!(service=%self.core.name, pgid=pgid, pids=?pids, "Found child PIDs in group via /proc");
+                                    info!(service=%self.core.name, pgid=pgid, pids=?pids, "Found child PIDs in group via /proc");
                                     true
                                 } else {
-                                    warn!(service=%self.core.name, pgid=pgid, "No child PIDs found in group via /proc");
+                                    debug!(service=%self.core.name, pgid=pgid, "No child PIDs found in group via /proc");
                                     false
                                 }
                             }
@@ -1162,7 +1253,7 @@ impl ServiceActor for ForkingServiceActor {
                         };
 
                         if !is_alive {
-                            warn!(service=%self.core.name, pgid=pgid, "All processes in group exited");
+                            info!(service=%self.core.name, pgid=pgid, "All processes in group exited");
                             self.last_known_pid = None;
                             self.core.last_known_pid = None;
                             let status = ExitStatus { code: None, signal: None };

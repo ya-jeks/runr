@@ -111,7 +111,9 @@ pub struct ServiceSection {
     pub exec_start_pre: Option<String>,
     /// ExecStart=command with args (we keep it as a single string for now)
     pub exec_start: String,
-    /// Restart=no|on-failure|always
+    /// Restart=no|on-failure|always|halt.
+    ///
+    /// Ignored for `Type=oneshot`: oneshots are never restarted automatically.
     pub restart: RestartPolicy,
     /// TimeoutStopSec=10s
     pub timeout_stop: Option<Duration>,
@@ -631,6 +633,43 @@ Environment=VAL_B=BBB
     }
 
     #[test]
+    fn should_reject_a_line_without_an_equal_sign() {
+        // `Autostart no` used to be ignored and the service was started anyway.
+        let txt = "[Service]\nExecStart=/bin/true\nAutostart no\n";
+        let err = Service::parse_from_str(txt).unwrap_err();
+        assert!(
+            matches!(err, ParseError::NotAnAssignment(ref line) if line == "Autostart no"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn should_keep_quoted_environment_values_together() {
+        let txt = "[Service]\nExecStart=/bin/true\nEnvironment=\"A=one two\" B=\"three four\" C='five six' D=\"\"\n";
+        let svc = parse_ok(txt);
+        assert_eq!(
+            svc.service.environment,
+            vec![
+                ("A".to_string(), "one two".to_string()),
+                ("B".to_string(), "three four".to_string()),
+                ("C".to_string(), "five six".to_string()),
+                ("D".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_reject_an_environment_word_without_a_value_assignment() {
+        // `TYPO` used to be dropped silently.
+        let txt = "[Service]\nExecStart=/bin/true\nEnvironment=TYPO B=2\n";
+        let err = Service::parse_from_str(txt).unwrap_err();
+        assert!(
+            matches!(err, ParseError::InvalidEnvironment(ref reason) if reason.contains("'TYPO' is not a NAME=VALUE assignment")),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn should_return_error_when_execstart_missing() {
         let txt = "[Service]\nType=simple\n";
         let err = Service::parse_from_str(txt).unwrap_err();
@@ -661,22 +700,26 @@ Environment=VAL_B=BBB
     }
 
     #[test]
-    fn should_error_when_oneshot_without_explicit_restart_no() {
-        // Restart defaults to Always, which must be rejected for oneshot
+    fn should_accept_oneshot_without_explicit_restart() {
+        // The restart policy is irrelevant for oneshots (they are never restarted
+        // automatically), so the default must not make the unit invalid: a unit
+        // that is silently not loaded is far worse than an unused setting.
         let txt = "[Service]\nType=oneshot\nExecStart=/bin/true\n";
-        let err = Service::parse_from_str(txt).unwrap_err();
-        assert!(matches!(err, ParseError::InvalidEnum("Service.Restart", _)));
+        let svc = parse_ok(txt);
+        assert!(matches!(svc.service.r#type, ServiceType::Oneshot));
     }
 
     #[test]
-    fn should_error_when_oneshot_with_restart_always_or_on_failure() {
-        for restart in ["always", "on-failure"] {
+    fn should_accept_oneshot_with_any_restart_policy() {
+        for restart in ["no", "on-failure", "always", "halt"] {
             let txt = format!(
                 "[Service]\nType=oneshot\nRestart={}\nExecStart=/bin/true\n",
                 restart
             );
-            let err = Service::parse_from_str(&txt).unwrap_err();
-            assert!(matches!(err, ParseError::InvalidEnum("Service.Restart", _)));
+            assert!(
+                Service::parse_from_str(&txt).is_ok(),
+                "oneshot with Restart={restart} must parse"
+            );
         }
     }
 

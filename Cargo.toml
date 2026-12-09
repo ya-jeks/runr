@@ -2,13 +2,17 @@
 name = "runr"
 version = "1.0.0"
 edition = "2024"
+license = "BSD-3-Clause"
 
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = "s"
 strip = "symbols"
-panic = "abort"
+# Deliberately NOT `panic = "abort"`: runr is PID 1, and an abort would make the
+# kernel SIGKILL every service in the container. With unwinding a panic stays
+# inside the task that caused it (a service actor is then marked Failed, see
+# SimpleSupervisor::register_actor) and the other services keep running.
 
 [dependencies]
 tikv-jemallocator = "0.6.1"
@@ -33,7 +37,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 uuid = { version = "1", features = ["v4"] }
-chrono-tz = "0.9"
 humantime-serde = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"

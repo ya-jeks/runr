@@ -9,6 +9,11 @@ use crate::orchestration::TimeProvider;
 
 type CpuCacheEntry = (chrono::DateTime<chrono::Utc>, u64, f64);
 
+/// How long the last CPU sample of a process is kept. A sample is only needed
+/// for the next poll of the same process: one poll per second keeps an entry
+/// alive, anything polled less often is dropped again.
+const CPU_SAMPLE_TTL: chrono::Duration = chrono::Duration::seconds(60);
+
 /// Provider of process and cgroup metrics with cached CPU percentage (window ~100ms).
 pub struct MetricsProvider {
     /// Cache by PID: pid -> (ts, total_cpu_usecs, percent)
@@ -36,10 +41,7 @@ impl MetricsProvider {
         let now = self.time.now_utc();
         let proc_root = get_proc_root();
 
-        let mem = p::proc_status_mem(pid, &proc_root).unwrap_or(p::ProcMemRss {
-            vm_rss_bytes: 0,
-            vm_hwm_bytes: 0,
-        });
+        let mem = p::proc_status_mem(pid, &proc_root).unwrap_or_default();
         let ticks = p::proc_stat_cpu_ticks(pid, &proc_root)
             .map(|t| t.total_ticks)
             .unwrap_or(0);
@@ -57,6 +59,9 @@ impl MetricsProvider {
         let mut pct = 0.0f64;
         {
             let mut cache = self.proc_cpu_cache.lock().await;
+            // Every process that was ever part of a process group used to get a
+            // permanent entry here (all connections of a database, over days).
+            cache.retain(|_, (ts, _, _)| now - *ts < CPU_SAMPLE_TTL);
             if let Some((prev_ts, prev_usecs, prev_pct)) = cache.get(&pid).cloned() {
                 let dt_us = (now - prev_ts).num_microseconds().unwrap_or(0);
                 let du_us = total_usecs.saturating_sub(prev_usecs) as i128;
@@ -77,10 +82,7 @@ impl MetricsProvider {
         use crate::common::proc as p;
         let proc_root = get_proc_root();
 
-        let mem = p::proc_status_mem_self(pid, &proc_root).unwrap_or(p::ProcMemRss {
-            vm_rss_bytes: 0,
-            vm_hwm_bytes: 0,
-        });
+        let mem = p::proc_status_mem_self(pid, &proc_root).unwrap_or_default();
         (mem.vm_rss_bytes, mem.vm_hwm_bytes)
     }
 
@@ -128,6 +130,7 @@ impl MetricsProvider {
         let mut cpu_pct = 0.0f64;
         {
             let mut cache = self.cgroup_cpu_cache.lock().await;
+            cache.retain(|_, (ts, _, _)| now - *ts < CPU_SAMPLE_TTL);
             if let Some((prev_ts, prev_usecs, prev_pct)) = cache.get(path).cloned() {
                 let dt_us = (now - prev_ts).num_microseconds().unwrap_or(0);
                 let du_us = cpu.usage_usec.saturating_sub(prev_usecs) as i128;
@@ -156,5 +159,23 @@ impl MetricsProvider {
             metrics.pressure_full_avg10
         );
         (metrics, summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_cpu_samples_are_evicted() {
+        let mut cache: BTreeMap<i32, CpuCacheEntry> = BTreeMap::new();
+        let now = chrono::Utc::now();
+        for pid in 1..=5 {
+            let age = chrono::Duration::seconds(pid as i64 * 20);
+            cache.insert(pid, (now - age, 0, 0.0));
+        }
+        // 20 s and 40 s old samples are kept; pid 3 is exactly 60 s old, 4 and 5 are older.
+        cache.retain(|_, (ts, _, _)| now - *ts < CPU_SAMPLE_TTL);
+        assert_eq!(cache.keys().cloned().collect::<Vec<i32>>(), vec![1, 2]);
     }
 }

@@ -958,3 +958,233 @@ async fn should_stop_even_when_exec_stop_env_file_missing() {
     handle.send(ServiceCommand::Shutdown).await.unwrap();
     join.await.unwrap().unwrap();
 }
+
+// -------- Restart scheduling: Backoff must not block commands --------
+
+/// Collects events until `pred` returns true or `timeout` elapses.
+async fn saw_event<F>(
+    ev_rx: &mut tokio::sync::mpsc::Receiver<ServiceEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> bool
+where
+    F: FnMut(&ServiceEvent) -> bool,
+{
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return false,
+            ev = ev_rx.recv() => {
+                match ev {
+                    Some(ev) => {
+                        if pred(&ev) {
+                            return true;
+                        }
+                    }
+                    None => return false,
+                }
+            }
+        }
+    }
+}
+
+fn crashing_service() -> ServiceSection {
+    svc_with_exec("/bin/sh -c 'exit 1'")
+}
+
+#[tokio::test]
+async fn stop_during_backoff_cancels_pending_restart() {
+    let runner = Arc::new(RealProcessRunner::new());
+    let restart_sec = Duration::from_millis(300);
+    let mut actor = SimpleServiceActor::new(
+        "backoff-stop".to_string(),
+        crashing_service(),
+        None,
+        runner,
+        Duration::from_millis(200),
+        RestartPolicy::Always,
+        restart_sec,
+    );
+
+    let handle = actor.handle();
+    let mut ev_rx = actor.take_event_rx().expect("event rx");
+    let join = tokio::spawn(async move { Box::new(actor).run().await });
+
+    handle.send(ServiceCommand::Start).await.unwrap();
+    wait_for_state(&mut ev_rx, ServiceState::Backoff).await;
+
+    // Stop must be processed immediately, not after RestartSec.
+    handle.send(ServiceCommand::Stop).await.unwrap();
+    wait_for_state(&mut ev_rx, ServiceState::Stopped).await;
+
+    // The cancelled restart must not fire later.
+    let restarted = saw_event(&mut ev_rx, restart_sec + Duration::from_millis(400), |ev| {
+        matches!(ev, ServiceEvent::Started { .. })
+    })
+    .await;
+    assert!(
+        !restarted,
+        "service must stay stopped after Stop in Backoff"
+    );
+    assert_eq!(handle.status().state, ServiceState::Stopped);
+
+    handle.send(ServiceCommand::Shutdown).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), join).await;
+}
+
+#[tokio::test]
+async fn shutdown_during_backoff_does_not_wait_for_restart_delay() {
+    let runner = Arc::new(RealProcessRunner::new());
+    let mut actor = SimpleServiceActor::new(
+        "backoff-shutdown".to_string(),
+        crashing_service(),
+        None,
+        runner,
+        Duration::from_millis(200),
+        RestartPolicy::Always,
+        Duration::from_secs(30),
+    );
+
+    let handle = actor.handle();
+    let mut ev_rx = actor.take_event_rx().expect("event rx");
+    let join = tokio::spawn(async move { Box::new(actor).run().await });
+
+    handle.send(ServiceCommand::Start).await.unwrap();
+    wait_for_state(&mut ev_rx, ServiceState::Backoff).await;
+
+    handle.send(ServiceCommand::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), join)
+        .await
+        .expect("shutdown must not wait for the 30s restart delay")
+        .expect("join")
+        .expect("actor finishes cleanly");
+}
+
+#[tokio::test]
+async fn stop_resets_failed_service_to_stopped() {
+    let runner = Arc::new(RealProcessRunner::new());
+    let mut actor = SimpleServiceActor::new(
+        "failed-stop".to_string(),
+        crashing_service(),
+        None,
+        runner,
+        Duration::from_millis(200),
+        RestartPolicy::No,
+        Duration::from_millis(100),
+    );
+
+    let handle = actor.handle();
+    let mut ev_rx = actor.take_event_rx().expect("event rx");
+    let join = tokio::spawn(async move { Box::new(actor).run().await });
+
+    handle.send(ServiceCommand::Start).await.unwrap();
+    wait_for_state(&mut ev_rx, ServiceState::Failed).await;
+
+    // `runr stop` on a failed service has to stick (systemd: inactive).
+    handle.send(ServiceCommand::Stop).await.unwrap();
+    wait_for_state(&mut ev_rx, ServiceState::Stopped).await;
+    assert_eq!(handle.status().state, ServiceState::Stopped);
+
+    handle.send(ServiceCommand::Shutdown).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), join).await;
+}
+
+#[tokio::test]
+async fn failed_exec_start_pre_is_retried_after_restart_sec() {
+    let mut service = svc_with_exec("/bin/sleep 30");
+    service.exec_start_pre = Some("/bin/sh -c 'exit 1'".to_string());
+
+    let runner = Arc::new(RealProcessRunner::new());
+    let mut actor = SimpleServiceActor::new(
+        "pre-retry".to_string(),
+        service,
+        None,
+        runner,
+        Duration::from_millis(200),
+        RestartPolicy::Always,
+        Duration::from_millis(100),
+    );
+
+    let handle = actor.handle();
+    let mut ev_rx = actor.take_event_rx().expect("event rx");
+    let join = tokio::spawn(async move { Box::new(actor).run().await });
+
+    handle.send(ServiceCommand::Start).await.unwrap();
+
+    // ExecStartPre keeps failing: the service must keep retrying instead of
+    // getting stuck in Backoff forever.
+    let mut scheduled = 0;
+    let enough = saw_event(&mut ev_rx, Duration::from_secs(3), |ev| {
+        if matches!(ev, ServiceEvent::RestartScheduled { .. }) {
+            scheduled += 1;
+        }
+        scheduled >= 3
+    })
+    .await;
+    assert!(
+        enough,
+        "expected at least 3 scheduled restarts, got {scheduled}"
+    );
+    assert!(scheduled >= 3);
+
+    handle.send(ServiceCommand::Shutdown).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), join).await;
+}
+
+#[tokio::test]
+async fn failed_start_command_is_retried_or_not_depending_on_policy() {
+    // The start command itself cannot be built (mandatory EnvironmentFile is missing).
+    fn service_with_missing_env() -> ServiceSection {
+        let mut svc = svc_with_exec("/bin/sleep 30");
+        svc.environment_files = vec![(false, PathBuf::from("/nonexistent/runr-test.env"))];
+        svc
+    }
+
+    // Restart=no: stays Failed, no retry.
+    let runner = Arc::new(RealProcessRunner::new());
+    let mut actor = SimpleServiceActor::new(
+        "env-no".to_string(),
+        service_with_missing_env(),
+        None,
+        runner,
+        Duration::from_millis(200),
+        RestartPolicy::No,
+        Duration::from_millis(100),
+    );
+    let handle = actor.handle();
+    let mut ev_rx = actor.take_event_rx().expect("event rx");
+    let join = tokio::spawn(async move { Box::new(actor).run().await });
+    handle.send(ServiceCommand::Start).await.unwrap();
+    wait_for_state(&mut ev_rx, ServiceState::Failed).await;
+    assert_eq!(handle.status().restarts, 0);
+    handle.send(ServiceCommand::Shutdown).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), join).await;
+
+    // Restart=always: retried after RestartSec.
+    let runner = Arc::new(RealProcessRunner::new());
+    let mut actor = SimpleServiceActor::new(
+        "env-always".to_string(),
+        service_with_missing_env(),
+        None,
+        runner,
+        Duration::from_millis(200),
+        RestartPolicy::Always,
+        Duration::from_millis(100),
+    );
+    let handle = actor.handle();
+    let mut ev_rx = actor.take_event_rx().expect("event rx");
+    let join = tokio::spawn(async move { Box::new(actor).run().await });
+    handle.send(ServiceCommand::Start).await.unwrap();
+    let enough = saw_event(&mut ev_rx, Duration::from_secs(3), |ev| {
+        matches!(ev, ServiceEvent::RestartScheduled { .. })
+    })
+    .await;
+    assert!(
+        enough,
+        "a failed start command must be retried with Restart=always"
+    );
+    assert!(handle.status().restarts >= 1);
+    handle.send(ServiceCommand::Shutdown).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), join).await;
+}

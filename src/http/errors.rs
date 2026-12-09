@@ -32,6 +32,11 @@ impl IntoResponse for ApiError {
             ApiError::BackgroundNotFound { .. } => {
                 (StatusCode::NOT_FOUND, "not_found", self.to_string())
             }
+            ApiError::Unavailable { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                self.to_string(),
+            ),
             ApiError::Internal { .. } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",

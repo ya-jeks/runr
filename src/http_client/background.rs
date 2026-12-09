@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::http::dto::{
     ActionAck, BackgroundServiceResponse, BackgroundServiceStatus, RunBackgroundRequest,
 };
-use crate::http_client::transport::HttpTransport;
+use crate::http_client::transport::{HttpTransport, url_escape};
 
 /// Background services API
 pub struct BackgroundApi<'a> {
@@ -30,14 +30,14 @@ impl<'a> BackgroundApi<'a> {
     /// Get status of a background service
     pub async fn status(&self, id: &str) -> Result<BackgroundServiceStatus> {
         self.transport
-            .get_json(&format!("/api/v1/background/{}", id))
+            .get_json(&format!("/api/v1/background/{}", url_escape(id)))
             .await
     }
 
     /// Remove a background service
     pub async fn remove(&self, id: &str) -> Result<ActionAck> {
         self.transport
-            .delete_json(&format!("/api/v1/background/{}", id))
+            .delete_json(&format!("/api/v1/background/{}", url_escape(id)))
             .await
     }
 
@@ -46,7 +46,7 @@ impl<'a> BackgroundApi<'a> {
         self.transport
             .request_json(
                 http::Method::POST,
-                &format!("/api/v1/background/{}/stop", id),
+                &format!("/api/v1/background/{}/stop", url_escape(id)),
                 None,
             )
             .await
@@ -55,7 +55,7 @@ impl<'a> BackgroundApi<'a> {
     /// Download log for a background service
     pub async fn download_log(&self, id: &str) -> Result<Vec<u8>> {
         self.transport
-            .get_bytes(&format!("/api/v1/background/{}/log", id))
+            .get_bytes(&format!("/api/v1/background/{}/log", url_escape(id)))
             .await
     }
 }

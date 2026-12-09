@@ -19,7 +19,13 @@ impl<'a> ActionsApi<'a> {
             .await
     }
 
+    /// Longest time `wait` polls. A stop may legitimately take the whole
+    /// `TimeoutStopSec` of a service, so it is generous; it only guards against
+    /// hanging forever when the supervisor is stuck.
+    const ACTION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
     pub async fn wait(&self, id: &str) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Self::ACTION_WAIT_TIMEOUT;
         loop {
             let st = self.status(id).await?;
             match st.state {
@@ -31,7 +37,13 @@ impl<'a> ActionsApi<'a> {
                     }
                     return Err(anyhow!(msg));
                 }
-                dto::ActionState::Accepted | dto::ActionState::Running => {
+                state @ (dto::ActionState::Accepted | dto::ActionState::Running) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(anyhow!(
+                            "timeout waiting for action {id}: still {state:?} after {:?}; the action keeps running in the supervisor",
+                            Self::ACTION_WAIT_TIMEOUT
+                        ));
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
             }

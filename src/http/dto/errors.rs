@@ -23,6 +23,9 @@ pub enum ApiError {
 
     #[error("background service not found: {id}")]
     BackgroundNotFound { id: String },
+
+    #[error("service unavailable: {message}")]
+    Unavailable { message: String },
 }
 
 impl ApiError {

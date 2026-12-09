@@ -47,6 +47,7 @@ impl HttpApiImpl {
             metrics.clone(),
             action_runner.clone(),
             time.now_utc(),
+            manager.shutdown_signal().clone(),
         );
 
         let services_ctrl = ServicesController::new(
@@ -57,7 +58,8 @@ impl HttpApiImpl {
             action_runner.clone(),
         );
 
-        let timers_ctrl = TimersController::new(repo.clone(), action_runner.clone());
+        let timers_ctrl = TimersController::new(repo.clone(), action_runner.clone())
+            .with_manager(manager.clone());
 
         let units_ctrl = UnitsController::new(
             manager.clone(),

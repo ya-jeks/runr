@@ -75,6 +75,7 @@ Feature: Forking service lifecycle
       Type=forking
       ExecStart=/bin/sh -c "exit 0"
       PIDFile=/tmp/forking-timeout.pid
+      Restart=no
       TimeoutStartSec=2s
       Autostart=yes
       """
@@ -94,19 +95,20 @@ Feature: Forking service lifecycle
       Type=forking
       ExecStart=/bin/sh -c "echo 999999 > /tmp/forking-dead-pid.pid; exit 0"
       PIDFile=/tmp/forking-dead-pid.pid
+      Restart=no
       TimeoutStartSec=5s
       Autostart=yes
       """
     And I trigger a units refresh
     Then the service "forking-dead-pid" status should be "Failed"
 
+  @linux-only
   Scenario: Forking service detects daemon exit after successful start
-    # This test verifies that a forking service:
+    # Linux only: runr is a subreaper there, so the daemon is reparented to it
+    # and its real exit status is recovered.
     # 1. Successfully starts and reaches Running state
     # 2. Detects when the daemon process exits (sleep completes normally)
     # 3. Transitions to Stopped state (exit code 0 with Restart=no)
-    # Note: For forking services, when the daemon exits normally (code 0),
-    # the service transitions to Stopped, not Failed.
     When I delete the file "/tmp/forking-exit-after-start.pid"
     And I add a service file "forking-exit-after-start.service" with:
       """
@@ -121,11 +123,7 @@ Feature: Forking service lifecycle
     Then the service "forking-exit-after-start" status should be "Running"
     # Wait for the daemon to exit (sleep 2 completes normally with exit code 0)
     When I wait for 4 seconds
-    # Since forking process exit is detected via polling (not wait()),
-    # the exit status is unknown (code: None, signal: None).
-    # With Restart=no and unknown exit status, it transitions to Failed.
-    Then the service "forking-exit-after-start" status should be "Failed"
-
+    Then the service "forking-exit-after-start" status should be "Stopped"
   Scenario: Forking service handles slow ExecStop
     # This test verifies that a forking service:
     # 1. Starts successfully and reaches Running state
@@ -158,21 +156,17 @@ Feature: Forking service lifecycle
       Type=forking
       ExecStart=/bin/sh -c "echo $$ > /tmp/forking-wrong-pid.pid; exit 0"
       PIDFile=/tmp/forking-wrong-pid.pid
+      Restart=no
       TimeoutStartSec=5s
       Autostart=yes
       """
     And I trigger a units refresh
     Then the service "forking-wrong-pid" status should be "Failed"
 
+  @linux-only
   Scenario: Forking service with Restart=on-failure does not restart on normal exit
-    # This test verifies that a forking service with Restart=on-failure:
-    # 1. Starts successfully and reaches Running state
-    # 2. When the daemon exits normally (detected via polling with unknown status),
-    #    it does NOT restart because the exit status is unknown (code: None, signal: None)
-    # 3. Transitions to Failed state (unknown exit status is treated as failure)
-    # Note: For forking services, exit status is detected via polling, not wait(),
-    # so the actual exit code is unknown. With Restart=on-failure and unknown status,
-    # the service does not restart (should_restart = false when code and signal are None).
+    # Linux only: the exit status of the daemon is recovered through the
+    # subreaper. A clean exit (code 0) is not a failure, so the service stops.
     When I delete the file "/tmp/forking-restart-on-failure.pid"
     And I add a service file "forking-restart-on-failure.service" with:
       """
@@ -186,10 +180,37 @@ Feature: Forking service lifecycle
       """
     And I trigger a units refresh
     Then the service "forking-restart-on-failure" status should be "Running"
-    # With unknown exit status and Restart=on-failure, service transitions to Failed
-    Then the service "forking-restart-on-failure" status should be "Failed"
+    When I wait for 4 seconds
+    Then the service "forking-restart-on-failure" status should be "Stopped"
     And the service "forking-restart-on-failure" restart count should be 0
 
+  Scenario: Forking service with Restart=on-failure restarts when the daemon crashes
+    # The daemon exits with a non-zero code: it must be brought back on every
+    # platform (where the exit status cannot be recovered, an unknown status of
+    # a disappeared daemon counts as a failure too).
+    When I delete the file "/tmp/forking-crash-on-failure.pid"
+    And I delete the file "/tmp/forking-crash-on-failure.count"
+    And I add a file "/tmp/forking-crash-on-failure.sh" with:
+      """
+      #!/bin/sh
+      echo x >> /tmp/forking-crash-on-failure.count
+      (sleep 2; exit 3) &
+      echo $! > /tmp/forking-crash-on-failure.pid
+      """
+    And I add a service file "forking-crash-on-failure.service" with:
+      """
+      [Service]
+      Type=forking
+      ExecStart=/bin/sh /tmp/forking-crash-on-failure.sh
+      PIDFile=/tmp/forking-crash-on-failure.pid
+      Restart=on-failure
+      RestartSec=1s
+      Autostart=yes
+      """
+    And I trigger a units refresh
+    Then the service "forking-crash-on-failure" status should be "Running"
+    And I wait for 3 seconds
+    Then the service "forking-crash-on-failure" restart count should be at least 1
   Scenario: Forking service passes MAINPID to ExecStop
     # This test verifies that a forking service:
     # 1. Starts successfully and reaches Running state
@@ -404,7 +425,9 @@ Feature: Forking service lifecycle
     When I start the service "simple-lastpid-restart"
     Then the service "simple-lastpid-restart" status should be "Running"
     And the file "/tmp/simple-lastpid-restart-stop.txt" should match a PID
-    And the file "/tmp/simple-lastpid-restart-start.txt" should match a PID
+    # ExecStart writes the file right after being started: wait for it instead of
+    # racing it (Running is published at spawn time).
+    And the file "/tmp/simple-lastpid-restart-start.txt" should match a PID with wait 5 seconds
 
   @forking-without-pid
   Scenario: Forking service without PIDFile reaches Running state immediately

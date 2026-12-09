@@ -6,7 +6,23 @@ use hyper::body::Incoming;
 use hyper::client::conn;
 use hyper_util::rt::TokioIo;
 use serde::de::DeserializeOwned;
+use std::time::Duration;
+
 use tokio::net::TcpStream;
+
+/// Time budget for connecting to the supervisor.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Time budget for one request and for reading one response body. Generous on
+/// purpose (log tails and unit listings can be large): only a supervisor that
+/// stopped answering hits it. Without it the CLI hung forever.
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Runs `fut` with the request time budget and names the operation in the error.
+async fn timed<T>(what: &str, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(IO_TIMEOUT, fut).await.map_err(|_| {
+        anyhow!("timeout while {what}: the supervisor did not answer within {IO_TIMEOUT:?}")
+    })?
+}
 
 /// Low-level HTTP transport for making requests to the runr API.
 pub struct HttpTransport {
@@ -27,21 +43,27 @@ impl HttpTransport {
         body: Full<Bytes>,
     ) -> Result<Response<Incoming>> {
         let (host, port) = parse_http_host_port(&self.base)?;
-        let stream = TcpStream::connect((host.as_str(), port))
-            .await
-            .with_context(|| format!("connect to {}:{}", host, port))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = conn::http1::handshake(io).await.context("http handshake")?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let uri = format!("{}{}", self.base, path);
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(ct) = content_type {
-            builder = builder.header("content-type", ct);
-        }
-        let req = builder.body(body).context("build request")?;
-        sender.send_request(req).await.context("send request")
+        let stream =
+            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+                .await
+                .map_err(|_| anyhow!("timeout connecting to {host}:{port}"))?
+                .with_context(|| format!("connect to {}:{}", host, port))?;
+
+        timed("sending the request", async move {
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = conn::http1::handshake(io).await.context("http handshake")?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let uri = format!("{}{}", self.base, path);
+            let mut builder = Request::builder().method(method).uri(uri);
+            if let Some(ct) = content_type {
+                builder = builder.header("content-type", ct);
+            }
+            let req = builder.body(body).context("build request")?;
+            sender.send_request(req).await.context("send request")
+        })
+        .await
     }
 
     /// Make a GET request and expect JSON response.
@@ -94,12 +116,14 @@ impl HttpTransport {
             .send_request(Method::GET, path, None, Full::new(Bytes::new()))
             .await?;
         let status = resp.status();
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .context("read response body")?
-            .to_bytes();
+        let bytes = timed("reading the response body", async {
+            resp.into_body()
+                .collect()
+                .await
+                .context("read response body")
+                .map(|collected| collected.to_bytes())
+        })
+        .await?;
         if !status.is_success() {
             let txt = String::from_utf8_lossy(&bytes).to_string();
             return Err(anyhow!("http {}: {}", status.as_u16(), txt));
@@ -122,12 +146,14 @@ impl HttpTransport {
             .send_request(method, path, Some("application/json"), full_body)
             .await?;
         let status = resp.status();
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .context("read response body")?
-            .to_bytes();
+        let bytes = timed("reading the response body", async {
+            resp.into_body()
+                .collect()
+                .await
+                .context("read response body")
+                .map(|collected| collected.to_bytes())
+        })
+        .await?;
         if !status.is_success() {
             let txt = String::from_utf8_lossy(&bytes).to_string();
             return Err(anyhow!("http {}: {}", status.as_u16(), txt));
@@ -137,11 +163,11 @@ impl HttpTransport {
 }
 
 fn parse_http_host_port(base: &str) -> Result<(String, u16)> {
-    // Expects http://host:port or http://host
-    let b = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"))
-        .ok_or_else(|| anyhow!("unsupported scheme in API base"))?;
+    // Expects http://host:port or http://host. `https://` used to be accepted and
+    // then silently sent as plain text.
+    let b = base.strip_prefix("http://").ok_or_else(|| {
+        anyhow!("unsupported scheme in API base '{base}': only http:// is supported")
+    })?;
 
     let hp = b.split('/').next().unwrap_or(b);
     let (host, port) = match hp.split_once(':') {
@@ -154,10 +180,21 @@ fn parse_http_host_port(base: &str) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
-/// URL escape helper (minimal implementation).
+/// Percent-encodes `s` for use as a single URL path segment.
+///
+/// Everything but the unreserved characters is encoded, so a unit name with
+/// `#`, `?`, `%` or `/` cannot change which resource the request addresses.
 pub fn url_escape(s: &str) -> String {
-    // Minimal: only replace spaces; sufficient for names like nginx.service
-    s.replace(' ', "%20")
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -178,5 +215,8 @@ mod tests {
     #[test]
     fn url_escape_should_replace_spaces() {
         assert_eq!(url_escape("a b"), "a%20b");
+        // A name must not be able to change the addressed resource.
+        assert_eq!(url_escape("a#b?c/d%e"), "a%23b%3Fc%2Fd%25e");
+        assert_eq!(url_escape("nginx.service"), "nginx.service");
     }
 }

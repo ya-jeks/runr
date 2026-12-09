@@ -110,6 +110,10 @@ pub async fn service_log_tail(
     axum::extract::Query(query): axum::extract::Query<dto::LogQuery>,
     Extension(api): Extension<Arc<dyn dto::RunrHttpApi>>,
 ) -> Result<String, dto::ApiError> {
-    let lines = query.lines.unwrap_or(0);
+    // Without a limit the whole log file used to be read into memory.
+    let lines = query
+        .lines
+        .unwrap_or(dto::DEFAULT_LOG_LINES)
+        .min(dto::MAX_LOG_LINES);
     api.service_log_tail(&name, lines).await
 }

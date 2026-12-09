@@ -51,9 +51,15 @@ pub async fn print_service_status_detailed(
     );
 
     // Loaded line (we don't have the actual file path, so we'll indicate it's managed by runr)
+    let enabled = if status.autostart {
+        "enabled"
+    } else {
+        "disabled"
+    };
     println!(
-        "     {} loaded (runr managed; enabled)",
-        colorize("Loaded:", COLOR_BOLD)
+        "     {} loaded (runr managed; {})",
+        colorize("Loaded:", COLOR_BOLD),
+        enabled
     );
 
     // Active line with uptime
@@ -168,15 +174,11 @@ pub async fn print_service_status_detailed(
 
                 // Print log lines with systemd-style formatting
                 for line in log_content.lines() {
-                    let colorized = colorize_log_line(line);
-                    // Try to parse and reformat, or just print as-is
-                    println!(
-                        "{} {}[{}]: {}",
-                        chrono::Utc::now().format("%b %d %H:%M:%S"),
-                        hostname,
-                        status.pid.unwrap_or(0),
-                        colorized
-                    );
+                    // The line is printed as it was written: a `[Log] Prefix=` adds
+                    // the service's own timestamp. The time of this command and a
+                    // hostname of "runr" would only be misleading here.
+                    let _ = hostname;
+                    println!("{}", colorize_log_line(line));
                 }
             }
             Err(_) => {

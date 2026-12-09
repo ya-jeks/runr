@@ -4,6 +4,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use tracing::warn;
 
+use crate::orchestration::ServiceState;
 use crate::orchestration::actors::ServiceHandle;
 use crate::orchestration::core::supervisor::Supervisor;
 use crate::orchestration::domain::ServiceCommand;
@@ -12,6 +13,12 @@ use crate::orchestration::domain::ServiceCommand;
 #[async_trait::async_trait]
 pub trait ServiceStarter: Send + Sync {
     async fn start(&self, name: &str) -> Result<()>;
+
+    /// Whether the service is running or still starting right now. `None` when
+    /// the starter cannot tell.
+    async fn is_active(&self, _name: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// `ServiceStarter` implementation backed by a prebuilt `name -> handle` map.
@@ -61,7 +68,21 @@ impl DynamicSupervisorStarter {
 impl ServiceStarter for DynamicSupervisorStarter {
     async fn start(&self, name: &str) -> Result<()> {
         // Strip .service suffix if present (timer Unit= field may include it)
-        let normalized = name.strip_suffix(".service").unwrap_or(name);
+        let normalized = self.name_of(name);
         self.supervisor.start(normalized).await
+    }
+
+    async fn is_active(&self, name: &str) -> Option<bool> {
+        let status = self.supervisor.status(self.name_of(name)).ok()?;
+        Some(matches!(
+            status.state,
+            ServiceState::Running | ServiceState::Starting
+        ))
+    }
+}
+
+impl DynamicSupervisorStarter {
+    fn name_of<'a>(&self, name: &'a str) -> &'a str {
+        name.strip_suffix(".service").unwrap_or(name)
     }
 }

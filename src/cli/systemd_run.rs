@@ -192,7 +192,12 @@ async fn handle_wait(client: &RunrClient, id: &str, quiet: bool) -> Result<i32> 
                     }
                 }
 
-                return Ok(code.unwrap_or(0));
+                // A job killed by a signal has no exit code: report 128 + signal
+                // like a shell does. An unknown outcome is a failure as well.
+                let exit_code = code
+                    .or_else(|| status.exit_signal.map(|sig| 128 + sig))
+                    .unwrap_or(1);
+                return Ok(exit_code);
             }
             _ => {
                 sleep(Duration::from_millis(500)).await;
