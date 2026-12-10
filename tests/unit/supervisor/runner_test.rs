@@ -332,6 +332,21 @@ async fn should_error_on_nonexistent_binary() {
     assert!(res.is_err(), "spawn of nonexistent binary must fail");
 }
 
+/// Cycles of one leak check. A leak grows with every cycle, so there have to be
+/// enough of them to tell it from the noise (see `FD_NOISE_TOLERANCE`).
+#[cfg(target_os = "linux")]
+const FD_LEAK_CYCLES: usize = 100;
+
+/// By how much the number of open file descriptors may differ between the two
+/// counts of a leak check without meaning a leak.
+///
+/// The tests of this binary run in parallel, and each of them holds descriptors
+/// of its own (a tokio runtime, a child process): they come and go while a
+/// check runs. A leak of the kind these checks are about costs at least one
+/// descriptor per cycle, `FD_LEAK_CYCLES` in total.
+#[cfg(target_os = "linux")]
+const FD_NOISE_TOLERANCE: usize = 20;
+
 /// Count open file descriptors of the current process via /proc/self/fd.
 #[cfg(target_os = "linux")]
 fn count_open_fds() -> usize {
@@ -426,7 +441,7 @@ async fn child_handle_drop_without_wait_must_not_leak_fds() {
 
     // Spawn 20 short-lived children, drop handles WITHOUT calling wait().
     // With the old std::mem::forget in Drop, each iteration leaked a pidfd.
-    for _ in 0..20 {
+    for _ in 0..FD_LEAK_CYCLES {
         let spec = sh_spec("true", StdioMode::Null, StdioMode::Null);
         let child = runner.spawn(spec).expect("spawn");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -437,8 +452,8 @@ async fn child_handle_drop_without_wait_must_not_leak_fds() {
     let fd_after = count_open_fds();
     let leaked = fd_after.saturating_sub(fd_baseline);
     assert!(
-        leaked <= 2,
-        "fd leak on drop without wait: baseline={fd_baseline}, after 20 cycles={fd_after}, leaked={leaked}"
+        leaked <= FD_NOISE_TOLERANCE,
+        "fd leak on drop without wait: baseline={fd_baseline}, after {FD_LEAK_CYCLES} cycles={fd_after}, leaked={leaked}"
     );
 }
 
@@ -457,7 +472,7 @@ async fn child_handle_drop_must_not_leak_fds() {
 
     let fd_baseline = count_open_fds();
 
-    for _ in 0..20 {
+    for _ in 0..FD_LEAK_CYCLES {
         let spec = sh_spec("true", StdioMode::Null, StdioMode::Null);
         let mut child = runner.spawn(spec).expect("spawn");
         let _ = child.wait().await.expect("wait");
@@ -468,8 +483,8 @@ async fn child_handle_drop_must_not_leak_fds() {
     let fd_after = count_open_fds();
     let leaked = fd_after.saturating_sub(fd_baseline);
     assert!(
-        leaked <= 2,
-        "fd leak: baseline={fd_baseline}, after 20 spawn+wait+drop={fd_after}, leaked={leaked}"
+        leaked <= FD_NOISE_TOLERANCE,
+        "fd leak: baseline={fd_baseline}, after {FD_LEAK_CYCLES} spawn+wait+drop={fd_after}, leaked={leaked}"
     );
 }
 
@@ -488,7 +503,7 @@ async fn child_handle_forget_must_not_leak_fds() {
 
     let fd_baseline = count_open_fds();
 
-    for _ in 0..20 {
+    for _ in 0..FD_LEAK_CYCLES {
         let spec = sh_spec("true", StdioMode::Null, StdioMode::Null);
         let mut child = runner.spawn(spec).expect("spawn");
         let _ = child.wait().await.expect("wait");
@@ -499,8 +514,8 @@ async fn child_handle_forget_must_not_leak_fds() {
     let fd_after = count_open_fds();
     let leaked = fd_after.saturating_sub(fd_baseline);
     assert!(
-        leaked <= 2,
-        "fd leak after forget: baseline={fd_baseline}, after 20 spawn+forget={fd_after}, leaked={leaked}"
+        leaked <= FD_NOISE_TOLERANCE,
+        "fd leak after forget: baseline={fd_baseline}, after {FD_LEAK_CYCLES} spawn+forget={fd_after}, leaked={leaked}"
     );
 }
 
@@ -521,7 +536,7 @@ async fn piped_spawn_cycle_must_not_leak_fds() {
 
     let fd_baseline = count_open_fds();
 
-    for _ in 0..20 {
+    for _ in 0..FD_LEAK_CYCLES {
         let spec = sh_spec("echo ok", StdioMode::Piped, StdioMode::Piped);
         let mut child = runner.spawn(spec).expect("spawn");
 
@@ -542,8 +557,8 @@ async fn piped_spawn_cycle_must_not_leak_fds() {
     let fd_after = count_open_fds();
     let leaked = fd_after.saturating_sub(fd_baseline);
     assert!(
-        leaked <= 2,
-        "fd leak: baseline={fd_baseline}, after 20 piped cycles={fd_after}, leaked={leaked}"
+        leaked <= FD_NOISE_TOLERANCE,
+        "fd leak: baseline={fd_baseline}, after {FD_LEAK_CYCLES} piped cycles={fd_after}, leaked={leaked}"
     );
 }
 
