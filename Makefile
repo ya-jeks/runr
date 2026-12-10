@@ -1,5 +1,6 @@
+# `test` must not rewrite sources: clippy runs without `--fix`.
 test: cucumber
-	cargo clippy --fix --allow-dirty -- --deny "warnings" && cargo test --lib
+	cargo clippy --all-targets --locked -- --deny warnings && cargo test --locked --lib --test unit
 
 test-coverage:
 	cargo install cargo-tarpaulin

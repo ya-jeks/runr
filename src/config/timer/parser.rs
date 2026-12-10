@@ -31,6 +31,9 @@ impl Timer {
                     }
                     _ => return Err(ParseError::UnknownSection(name.to_string())),
                 },
+                IniLine::NotAnAssignment(line) => {
+                    return Err(ParseError::NotAnAssignment(line.to_string()));
+                }
                 IniLine::KeyValue(k, v) => (k, v),
             };
 

@@ -2,11 +2,12 @@
 //! both to a single PID and to a process group (PGID), and
 //! non-blocking zombie reaping via `waitpid(WNOHANG)`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::Result;
 use tokio::io::AsyncRead;
@@ -14,6 +15,8 @@ use tokio::process::{Child, Command};
 use tracing::instrument;
 use tracing::{debug, error, info, warn};
 
+#[cfg(target_os = "linux")]
+use crate::common::capabilities::capabilities_to_drop;
 use crate::pre_exec_error;
 
 use crate::orchestration::process::runner::{
@@ -27,6 +30,9 @@ use {
     nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid},
     nix::unistd::Pid,
 };
+
+#[cfg(all(target_os = "linux", unix))]
+use crate::common::proc::signal_group_escapees;
 
 fn map_stdio(mode: StdioMode) -> Stdio {
     match mode {
@@ -65,6 +71,142 @@ fn nix_error_to_io(err: nix::Error) -> io::Error {
 #[cfg(unix)]
 fn errno_to_io(errno: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(errno as i32)
+}
+
+/// Coordinates the periodic zombie reaper with code that waits for a specific child.
+///
+/// `reap_zombies()` calls `waitpid(-1)`, which can collect a child that still has
+/// an owner waiting for it; the owner's own `waitpid(pid)` then fails with `ECHILD`
+/// and the exit status would be lost (breaking restart policies and exit codes).
+/// To prevent that, the reaper records the status of every registered PID, and the
+/// owner claims it with [`ReaperRegistry::take_status`] or
+/// [`ReaperRegistry::reap_or_take`].
+#[derive(Default)]
+pub struct ReaperRegistry {
+    state: Mutex<ReaperState>,
+}
+
+#[derive(Default)]
+struct ReaperState {
+    /// PIDs whose exit status will be requested by an owner.
+    owned: HashSet<i32>,
+    /// Statuses collected by the reaper and not yet claimed by the owner.
+    collected: HashMap<i32, ExitStatus>,
+}
+
+static GLOBAL_REAPER: LazyLock<ReaperRegistry> = LazyLock::new(ReaperRegistry::default);
+
+fn wait_status_to_exit(status: &WaitStatus) -> Option<(i32, ExitStatus)> {
+    match status {
+        WaitStatus::Exited(pid, code) => Some((
+            pid.as_raw(),
+            ExitStatus {
+                code: Some(*code),
+                signal: None,
+            },
+        )),
+        WaitStatus::Signaled(pid, sig, _core) => Some((
+            pid.as_raw(),
+            ExitStatus {
+                code: None,
+                signal: Some(*sig as i32),
+            },
+        )),
+        _ => None,
+    }
+}
+
+impl ReaperRegistry {
+    /// Registry shared by the supervisor's zombie reaper and every process started
+    /// through [`RealProcessRunner`].
+    pub fn global() -> &'static ReaperRegistry {
+        &GLOBAL_REAPER
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReaperState> {
+        // The critical section cannot leave the state inconsistent, so a lock
+        // poisoned by an unrelated panic is still safe to use.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Announces that the exit status of `pid` will be requested later.
+    pub fn register(&self, pid: i32) {
+        self.lock().owned.insert(pid);
+    }
+
+    /// Releases `pid`: its exit status is no longer needed.
+    pub fn unregister(&self, pid: i32) {
+        let mut st = self.lock();
+        st.owned.remove(&pid);
+        st.collected.remove(&pid);
+    }
+
+    /// Claims the status of `pid` when the reaper has already collected it.
+    pub fn take_status(&self, pid: i32) -> Option<ExitStatus> {
+        let mut st = self.lock();
+        st.owned.remove(&pid);
+        st.collected.remove(&pid)
+    }
+
+    /// Non-blocking wait for one child: returns its status when `pid` is a child of
+    /// this process and has exited (reaping it), or when the reaper collected it
+    /// earlier. Returns `None` while the process is still running.
+    pub fn reap_or_take(&self, pid: i32) -> Option<ExitStatus> {
+        let mut st = self.lock();
+        st.owned.remove(&pid);
+        if let Some(status) = st.collected.remove(&pid) {
+            return Some(status);
+        }
+        let status = Self::reap_and_record(&mut st, pid);
+        st.collected.remove(&pid);
+        status
+    }
+
+    /// `waitpid(pid, WNOHANG)`. When `pid` has exited and is registered, its
+    /// status is recorded so that an owner that later sees `ECHILD` can claim it.
+    fn reap_and_record(st: &mut ReaperState, pid: i32) -> Option<ExitStatus> {
+        let status = waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)).ok()?;
+        let (reaped_pid, status) = wait_status_to_exit(&status)?;
+        if st.owned.contains(&reaped_pid) {
+            st.collected.insert(reaped_pid, status);
+        }
+        Some(status)
+    }
+
+    /// Reaps every child of this process that has exited (non-blocking) and
+    /// remembers the statuses of registered PIDs for their owners.
+    pub fn reap_zombies(&self) -> Result<Vec<(i32, ExitStatus)>> {
+        let mut reaped = Vec::new();
+        // The lock is held for the whole loop so that an owner observing ECHILD
+        // always finds the recorded status when it acquires the lock afterwards.
+        let mut st = self.lock();
+        loop {
+            let collected = match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) => break,
+                // Stopped/Continued are reported for completeness; they are not exits.
+                Ok(status) => match wait_status_to_exit(&status) {
+                    Some(collected) => collected,
+                    None => continue,
+                },
+                Err(nix::errno::Errno::ECHILD) => break, // no children
+                Err(e) => {
+                    return Err(ProcessError::ReapFailed {
+                        source: errno_to_io(e),
+                    }
+                    .into());
+                }
+            };
+            let (pid, status) = collected;
+            if st.owned.contains(&pid) {
+                st.collected.insert(pid, status);
+            }
+            reaped.push((pid, status));
+        }
+        if !reaped.is_empty() {
+            debug!(count = reaped.len(), "reaped zombies");
+        }
+        Ok(reaped)
+    }
 }
 
 /// Production child handle for Unix.
@@ -120,7 +262,7 @@ impl ChildHandle for RealChildHandle {
                 }
                 None => None,
             };
-        info!(pid = self.pid, success = res.is_some(), "take_stdout");
+        debug!(pid = self.pid, success = res.is_some(), "take_stdout");
         res
     }
 
@@ -137,7 +279,7 @@ impl ChildHandle for RealChildHandle {
                 }
                 None => None,
             };
-        info!(pid = self.pid, success = res.is_some(), "take_stderr");
+        debug!(pid = self.pid, success = res.is_some(), "take_stderr");
         res
     }
 
@@ -153,22 +295,39 @@ impl ChildHandle for RealChildHandle {
             let res = child.wait().await;
             match res {
                 Ok(status) => {
+                    GLOBAL_REAPER.unregister(self.pid);
                     let status = to_exit_status_unix(status);
                     info!(pid = self.pid, code = ?status.code, signal = ?status.signal, "child exited");
                     Ok(status)
                 }
-                Err(e) => {
-                    let err_str = e.to_string();
-                    if err_str.contains("No child processes") || err_str.contains("not found") {
-                        warn!(pid = self.pid, error=%e, "wait failed with ECHILD (likely already reaped by reap_zombies)");
-                        Ok(ExitStatus {
-                            code: None,
-                            signal: None,
-                        })
-                    } else {
-                        error!(pid = self.pid, error=%e, "wait failed");
-                        Err(ProcessError::WaitFailed { source: e }.into())
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                    // The periodic zombie reaper (waitpid(-1)) collected this child
+                    // before tokio could. Its status was recorded at that moment.
+                    match GLOBAL_REAPER.take_status(self.pid) {
+                        Some(status) => {
+                            info!(
+                                pid = self.pid,
+                                code = ?status.code,
+                                signal = ?status.signal,
+                                "child exited (exit status recovered from zombie reaper)"
+                            );
+                            Ok(status)
+                        }
+                        None => {
+                            warn!(
+                                pid = self.pid,
+                                "child was reaped elsewhere; its exit status is unknown"
+                            );
+                            Ok(ExitStatus {
+                                code: None,
+                                signal: None,
+                            })
+                        }
                     }
+                }
+                Err(e) => {
+                    error!(pid = self.pid, error=%e, "wait failed");
+                    Err(ProcessError::WaitFailed { source: e }.into())
                 }
             }
         })
@@ -182,7 +341,7 @@ impl ChildHandle for RealChildHandle {
         match kill(Pid::from_raw(pid), sig_num) {
             Ok(_) => Ok(()),
             Err(nix::errno::Errno::ESRCH) => {
-                warn!(pid, "signal failed: process not found (ESRCH)");
+                info!(pid, "signal failed: process not found (ESRCH)");
                 Ok(())
             }
             Err(e) => {
@@ -207,10 +366,24 @@ impl ChildHandle for RealChildHandle {
                 ?sig_num,
                 "sending signal to process group"
             );
+            // Descendants that moved to another session/process group are not
+            // reached by the group signal; signal them explicitly.
+            #[cfg(target_os = "linux")]
+            {
+                let escapees = signal_group_escapees(
+                    self.pid,
+                    self.pid,
+                    sig_num as i32,
+                    crate::common::env::get_proc_root(),
+                );
+                if !escapees.is_empty() {
+                    info!(pid = self.pid, pids = ?escapees, "signalling processes that left the group");
+                }
+            }
             match kill(Pid::from_raw(pgid), sig_num) {
                 Ok(_) => Ok(()),
                 Err(nix::errno::Errno::ESRCH) => {
-                    warn!(pgid, "signal group failed: group not found (ESRCH)");
+                    info!(pgid, "signal group failed: group not found (ESRCH)");
                     Ok(())
                 }
                 Err(nix::errno::Errno::EPERM) => {
@@ -295,7 +468,8 @@ impl ProcessRunner for RealProcessRunner {
             let uid = spec.user;
             let gid = spec.group;
             #[cfg(target_os = "linux")]
-            let caps = spec.capability_bounding_set.clone();
+            let caps_to_drop: Vec<u32> = capabilities_to_drop(&spec.capability_bounding_set)
+                .map_err(|reason| ProcessError::InvalidSpec { reason })?;
             #[cfg(not(target_os = "linux"))]
             let _caps = spec.capability_bounding_set.clone();
             let cgroup_pids_file = spec.cgroup_pids_file.clone();
@@ -393,69 +567,19 @@ impl ProcessRunner for RealProcessRunner {
                     ));
                 }
 
-                // 4) Drop capabilities (Linux only) — via prctl(PR_CAPBSET_DROP)
+                // 4) Capability bounding set (Linux only): keep only the capabilities
+                //    listed in CapabilityBoundingSet=, drop everything else.
+                //    Same meaning as systemd: the listed capabilities are the ones to KEEP.
                 #[cfg(target_os = "linux")]
-                {
-                    // Simple mapping CAP_* names → numbers
-                    // libc does not provide CAP_* constants, so use values from linux/capability.h
-                    // See include/uapi/linux/capability.h in Linux kernel
-                    fn map_cap(name: &str) -> Option<libc::c_int> {
-                        match name {
-                            // Values correspond to CAP_* ordinal numbers in Linux
-                            "CAP_CHOWN" => Some(0),
-                            "CAP_DAC_OVERRIDE" => Some(1),
-                            "CAP_DAC_READ_SEARCH" => Some(2),
-                            "CAP_FOWNER" => Some(3),
-                            "CAP_FSETID" => Some(4),
-                            "CAP_KILL" => Some(5),
-                            "CAP_SETGID" => Some(6),
-                            "CAP_SETUID" => Some(7),
-                            "CAP_SETPCAP" => Some(8),
-                            "CAP_LINUX_IMMUTABLE" => Some(9),
-                            "CAP_NET_BIND_SERVICE" => Some(10),
-                            "CAP_NET_BROADCAST" => Some(11),
-                            "CAP_NET_ADMIN" => Some(12),
-                            "CAP_NET_RAW" => Some(13),
-                            "CAP_IPC_LOCK" => Some(14),
-                            "CAP_IPC_OWNER" => Some(15),
-                            "CAP_SYS_MODULE" => Some(16),
-                            "CAP_SYS_RAWIO" => Some(17),
-                            "CAP_SYS_CHROOT" => Some(18),
-                            "CAP_SYS_PTRACE" => Some(19),
-                            "CAP_SYS_PACCT" => Some(20),
-                            "CAP_SYS_ADMIN" => Some(21),
-                            "CAP_SYS_BOOT" => Some(22),
-                            "CAP_SYS_NICE" => Some(23),
-                            "CAP_SYS_RESOURCE" => Some(24),
-                            "CAP_SYS_TIME" => Some(25),
-                            "CAP_SYS_TTY_CONFIG" => Some(26),
-                            "CAP_MKNOD" => Some(27),
-                            "CAP_LEASE" => Some(28),
-                            "CAP_AUDIT_WRITE" => Some(29),
-                            "CAP_AUDIT_CONTROL" => Some(30),
-                            "CAP_SETFCAP" => Some(31),
-                            "CAP_MAC_OVERRIDE" => Some(32),
-                            "CAP_MAC_ADMIN" => Some(33),
-                            "CAP_SYSLOG" => Some(34),
-                            "CAP_WAKE_ALARM" => Some(35),
-                            "CAP_BLOCK_SUSPEND" => Some(36),
-                            "CAP_AUDIT_READ" => Some(37),
-                            _ => None,
-                        }
-                    }
-                    for name in &caps {
-                        if let Some(cap) = map_cap(name.as_str())
-                            && libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0)
-                                != 0
-                        {
-                            return Err(pre_exec_error!(
-                                format!(
-                                    "Failed to drop capability {} (prctl PR_CAPBSET_DROP)",
-                                    name
-                                ),
-                                io::Error::last_os_error()
-                            ));
-                        }
+                for cap in caps_to_drop.iter().copied() {
+                    if libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) != 0 {
+                        return Err(pre_exec_error!(
+                            format!(
+                                "Failed to drop capability {} from bounding set (prctl PR_CAPBSET_DROP)",
+                                cap
+                            ),
+                            io::Error::last_os_error()
+                        ));
                     }
                 }
 
@@ -555,6 +679,9 @@ impl ProcessRunner for RealProcessRunner {
         })?;
 
         info!(pid, argv = ?spec.argv, uid = ?spec.user, gid = ?spec.group, nice = ?spec.nice, nofile = ?spec.limit_nofile, caps = spec.capability_bounding_set.len(), "spawned child");
+        // From now on the exit status of this child matters: ask the zombie
+        // reaper to remember it if the reaper collects the child first.
+        GLOBAL_REAPER.register(pid);
         Ok(Box::new(RelChildHandleAdapter::new(
             child,
             pid,
@@ -564,42 +691,7 @@ impl ProcessRunner for RealProcessRunner {
 
     #[instrument(skip(self))]
     fn reap_zombies(&self) -> Result<Vec<(i32, ExitStatus)>> {
-        let mut reaped = Vec::new();
-        loop {
-            match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::Exited(pid, code)) => {
-                    reaped.push((
-                        pid.as_raw(),
-                        ExitStatus {
-                            code: Some(code),
-                            signal: None,
-                        },
-                    ));
-                }
-                Ok(WaitStatus::Signaled(pid, sig, _core)) => {
-                    reaped.push((
-                        pid.as_raw(),
-                        ExitStatus {
-                            code: None,
-                            signal: Some(sig as i32),
-                        },
-                    ));
-                }
-                Ok(WaitStatus::StillAlive) => break,
-                Ok(_) => { /* ignore other statuses (Stopped/Continued) */ }
-                Err(nix::errno::Errno::ECHILD) => break, // no children
-                Err(e) => {
-                    return Err(ProcessError::ReapFailed {
-                        source: errno_to_io(e),
-                    }
-                    .into());
-                }
-            }
-        }
-        if !reaped.is_empty() {
-            debug!(count = reaped.len(), "reaped zombies");
-        }
-        Ok(reaped)
+        GLOBAL_REAPER.reap_zombies()
     }
 }
 
@@ -609,6 +701,7 @@ type RelChildHandleAdapter = RealChildHandle;
 impl Drop for RealChildHandle {
     fn drop(&mut self) {
         if !self.is_clone {
+            GLOBAL_REAPER.unregister(self.pid);
             if let Some(child) = self.child.take() {
                 // tokio Child with kill_on_drop=false (default) does NOT kill
                 // the process on drop — it only closes internal handles (pidfd,
@@ -621,7 +714,134 @@ impl Drop for RealChildHandle {
                 drop(child);
             }
         } else {
-            info!(pid = self.pid, "dropping RealChildHandle (clone)");
+            debug!(pid = self.pid, "dropping RealChildHandle (clone)");
         }
+    }
+}
+
+#[cfg(test)]
+mod reaper_tests {
+    use super::*;
+
+    fn spec_of(argv: &[&str]) -> SpawnSpec {
+        SpawnSpec {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            working_directory: None,
+            env: BTreeMap::new(),
+            new_process_group: true,
+            stdout: StdioMode::Null,
+            stderr: StdioMode::Null,
+            user: None,
+            group: None,
+            limit_nofile: None,
+            nice: None,
+            capability_bounding_set: vec![],
+            cgroup_pids_file: None,
+            detached: false,
+        }
+    }
+
+    async fn wait_until_reaped(pid: i32, registry: &ReaperRegistry) -> ExitStatus {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let mut st = registry.lock();
+                if let Some(status) = ReaperRegistry::reap_and_record(&mut st, pid) {
+                    return status;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "child {pid} was not reaped in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_recovers_exit_code_collected_by_zombie_reaper() {
+        let runner = RealProcessRunner::new();
+        let mut child = runner.spawn(spec_of(&["/bin/sh", "-c", "exit 7"])).unwrap();
+        let pid = child.pid();
+
+        // The periodic zombie reaper wins the race and collects the child first.
+        let reaped = wait_until_reaped(pid, &GLOBAL_REAPER).await;
+        assert_eq!(reaped.code, Some(7));
+
+        // tokio now gets ECHILD: the status must be recovered, not reported as unknown.
+        let status = child.wait().await.expect("wait must not fail on ECHILD");
+        assert_eq!(status.code, Some(7));
+        assert!(!status.is_unknown());
+        // ...and the recovered status is claimed exactly once.
+        assert!(GLOBAL_REAPER.take_status(pid).is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_recovers_signal_collected_by_zombie_reaper() {
+        let runner = RealProcessRunner::new();
+        let mut child = runner
+            .spawn(spec_of(&["/bin/sh", "-c", "kill -9 $$"]))
+            .unwrap();
+        let pid = child.pid();
+
+        wait_until_reaped(pid, &GLOBAL_REAPER).await;
+
+        let status = child.wait().await.expect("wait must not fail on ECHILD");
+        assert_eq!(status.code, None);
+        assert_eq!(status.signal, Some(libc::SIGKILL));
+    }
+
+    #[tokio::test]
+    async fn statuses_are_kept_only_for_registered_pids() {
+        // A plain child nobody registered (e.g. an orphan reparented to runr).
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+
+        wait_until_reaped(pid, &GLOBAL_REAPER).await;
+
+        {
+            let st = GLOBAL_REAPER.lock();
+            assert!(!st.collected.contains_key(&pid));
+        }
+        assert!(GLOBAL_REAPER.take_status(pid).is_none());
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn reap_or_take_returns_status_once_child_exits() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 4"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let registry = ReaperRegistry::default();
+        registry.register(pid);
+
+        let status = wait_until_reaped(pid, &registry).await;
+        assert_eq!(status.code, Some(4));
+        // Already claimed by the reaper above: nothing left to take.
+        assert_eq!(registry.take_status(pid), Some(status));
+        assert!(registry.reap_or_take(pid).is_none());
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn reap_or_take_returns_none_while_child_runs() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let registry = ReaperRegistry::default();
+        registry.register(pid);
+
+        assert!(registry.reap_or_take(pid).is_none());
+        assert!(registry.take_status(pid).is_none());
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

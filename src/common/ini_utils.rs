@@ -9,11 +9,15 @@ pub enum IniLine<'a> {
     Section(&'a str),
     /// Key=Value pair (both trimmed).
     KeyValue(&'a str, &'a str),
+    /// Anything else: a line that is neither empty, nor a comment, nor a section
+    /// header, nor `key=value`. It is a typo such as `ExecStart /bin/true`, and
+    /// silently skipping it hid the mistake.
+    NotAnAssignment(&'a str),
 }
 
 /// Classify a single raw line from an INI-style config file.
 /// Handles: trimming, empty lines, `#`/`;` comments, `[Section]` headers,
-/// `key=value` splitting. Lines without `=` are classified as Skip.
+/// `key=value` splitting. Lines without `=` are classified as NotAnAssignment.
 pub fn classify_ini_line(raw_line: &str) -> IniLine<'_> {
     let line = raw_line.trim();
     if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -24,16 +28,24 @@ pub fn classify_ini_line(raw_line: &str) -> IniLine<'_> {
     }
     match line.split_once('=') {
         Some((k, v)) => IniLine::KeyValue(k.trim(), v.trim()),
-        None => IniLine::Skip,
+        None => IniLine::NotAnAssignment(line),
     }
 }
 
 /// Set a field value in an INI-style file.
 ///
-/// Finds `[section]` header, then looks for `key=...` line and replaces its value.
-/// If the key is not found within the section, inserts it after the section header.
+/// Finds the `[section]` header, then replaces the value of every line that sets
+/// `key` or one of its `aliases`. All of them have to change: the last assignment
+/// in a section wins, so a second line with the old value would undo the new one.
+/// If the section sets neither, inserts `key=value` after the section header.
 /// Preserves all other lines, comments, and formatting.
-pub fn set_ini_field(content: &str, section: &str, key: &str, value: &str) -> String {
+pub fn set_ini_field(
+    content: &str,
+    section: &str,
+    key: &str,
+    aliases: &[&str],
+    value: &str,
+) -> String {
     let section_header = format!("[{}]", section);
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
 
@@ -60,23 +72,33 @@ pub fn set_ini_field(content: &str, section: &str, key: &str, value: &str) -> St
         .map(|pos| section_idx + 1 + pos)
         .unwrap_or(lines.len());
 
-    let key_lower = key.to_lowercase();
-    let key_idx = lines[section_idx + 1..next_section]
-        .iter()
-        .position(|l| {
-            let trimmed = l.trim();
-            if let Some(eq_pos) = trimmed.find('=') {
-                trimmed[..eq_pos].trim().to_lowercase() == key_lower
-            } else {
-                false
-            }
-        })
-        .map(|pos| section_idx + 1 + pos);
+    let is_same_key = |candidate: &str| {
+        candidate.eq_ignore_ascii_case(key)
+            || aliases
+                .iter()
+                .any(|alias| candidate.eq_ignore_ascii_case(alias))
+    };
 
-    if let Some(idx) = key_idx {
-        // Replace existing key=value line
-        lines[idx] = format!("{}={}", key, value);
-    } else {
+    let mut replaced = false;
+    for line in lines[section_idx + 1..next_section].iter_mut() {
+        let new_line = match classify_ini_line(line) {
+            IniLine::KeyValue(name, _) if is_same_key(name) => {
+                // An alias keeps its name: the operator wrote it that way.
+                Some(if name.eq_ignore_ascii_case(key) {
+                    format!("{key}={value}")
+                } else {
+                    format!("{name}={value}")
+                })
+            }
+            _ => None,
+        };
+        if let Some(new_line) = new_line {
+            *line = new_line;
+            replaced = true;
+        }
+    }
+
+    if !replaced {
         // Insert after section header
         lines.insert(section_idx + 1, format!("{}={}", key, value));
     }
@@ -99,7 +121,7 @@ mod tests {
     #[test]
     fn should_replace_existing_field() {
         let content = "[Service]\nExecStart=/bin/true\nAutostart=yes\n";
-        let result = set_ini_field(content, "Service", "Autostart", "no");
+        let result = set_ini_field(content, "Service", "Autostart", &[], "no");
         assert!(result.contains("Autostart=no"));
         assert!(!result.contains("Autostart=yes"));
         assert!(result.contains("ExecStart=/bin/true"));
@@ -108,7 +130,7 @@ mod tests {
     #[test]
     fn should_insert_missing_field() {
         let content = "[Service]\nExecStart=/bin/true\n";
-        let result = set_ini_field(content, "Service", "Autostart", "no");
+        let result = set_ini_field(content, "Service", "Autostart", &[], "no");
         assert!(result.contains("Autostart=no"));
         assert!(result.contains("ExecStart=/bin/true"));
     }
@@ -116,7 +138,7 @@ mod tests {
     #[test]
     fn should_add_missing_section() {
         let content = "[Unit]\nDescription=test\n";
-        let result = set_ini_field(content, "Service", "Autostart", "no");
+        let result = set_ini_field(content, "Service", "Autostart", &[], "no");
         assert!(result.contains("[Service]"));
         assert!(result.contains("Autostart=no"));
         assert!(result.contains("[Unit]"));
@@ -125,7 +147,7 @@ mod tests {
     #[test]
     fn should_handle_multiple_sections() {
         let content = "[Unit]\nDescription=test\n\n[Service]\nExecStart=/bin/true\nAutostart=yes\n\n[Install]\nWantedBy=multi-user\n";
-        let result = set_ini_field(content, "Service", "Autostart", "no");
+        let result = set_ini_field(content, "Service", "Autostart", &[], "no");
         assert!(result.contains("Autostart=no"));
         assert!(!result.contains("Autostart=yes"));
         // Other sections untouched
@@ -136,15 +158,52 @@ mod tests {
     #[test]
     fn should_be_case_insensitive_for_key() {
         let content = "[Service]\nautostart=yes\n";
-        let result = set_ini_field(content, "Service", "Autostart", "no");
+        let result = set_ini_field(content, "Service", "Autostart", &[], "no");
         assert!(result.contains("Autostart=no"));
     }
 
     #[test]
     fn should_handle_empty_content() {
-        let result = set_ini_field("", "Service", "Autostart", "no");
+        let result = set_ini_field("", "Service", "Autostart", &[], "no");
         assert!(result.contains("[Service]"));
         assert!(result.contains("Autostart=no"));
+    }
+
+    #[test]
+    fn should_change_every_line_that_sets_the_field() {
+        // The last assignment in a section wins: a second line with the old
+        // value would undo the new one, whatever the order.
+        let content = "[Service]\nExecStart=/bin/true\nStartOnBoot=true\nAutostart=yes\n";
+        let result = set_ini_field(content, "Service", "Autostart", &["StartOnBoot"], "no");
+        assert_eq!(
+            result,
+            "[Service]\nExecStart=/bin/true\nStartOnBoot=no\nAutostart=no\n"
+        );
+    }
+
+    #[test]
+    fn should_replace_an_alias_without_renaming_it() {
+        let content = "[Service]\nExecStart=/bin/true\nStartOnBoot=true\n";
+        let result = set_ini_field(content, "Service", "Autostart", &["StartOnBoot"], "no");
+        assert_eq!(result, "[Service]\nExecStart=/bin/true\nStartOnBoot=no\n");
+    }
+
+    #[test]
+    fn should_leave_commented_out_lines_alone() {
+        let content = "[Service]\n#Autostart=yes\n# StartOnBoot=true\nExecStart=/bin/true\n";
+        let result = set_ini_field(content, "Service", "Autostart", &["StartOnBoot"], "no");
+        // The new line goes right after the section header.
+        assert_eq!(
+            result,
+            "[Service]\nAutostart=no\n#Autostart=yes\n# StartOnBoot=true\nExecStart=/bin/true\n"
+        );
+    }
+
+    #[test]
+    fn should_not_touch_a_same_named_key_in_another_section() {
+        let content = "[Timer]\nAutostart=yes\nOnCalendar=daily\n";
+        let result = set_ini_field(content, "Timer", "Autostart", &[], "no");
+        assert_eq!(result, "[Timer]\nAutostart=no\nOnCalendar=daily\n");
     }
 
     // -------------------------
@@ -174,8 +233,19 @@ mod tests {
     }
 
     #[test]
-    fn should_classify_line_without_equals_as_skip() {
-        assert_eq!(classify_ini_line("no-equals"), IniLine::Skip);
+    fn should_classify_line_without_equals_as_not_an_assignment() {
+        assert_eq!(
+            classify_ini_line("  ExecStart /bin/true  "),
+            IniLine::NotAnAssignment("ExecStart /bin/true")
+        );
+        assert_eq!(
+            classify_ini_line("no-equals"),
+            IniLine::NotAnAssignment("no-equals")
+        );
+        assert_eq!(
+            classify_ini_line("[Service"),
+            IniLine::NotAnAssignment("[Service")
+        );
     }
 
     #[test]

@@ -350,21 +350,24 @@ impl PrefixSink {
         }
     }
 
-    /// Write a single prefixed line to the inner sink. Errors are swallowed.
+    /// Write a single prefixed line to the inner sink.
+    ///
+    /// A write error is returned to the caller. The caller keeps reading the
+    /// service output (so the service is never blocked) and reports the lost
+    /// bytes; swallowing the error here would make a full disk completely silent.
     async fn write_prefixed_line(
         &self,
         stream: LogStream,
         line_data: &[u8],
         scratch: &mut Vec<u8>,
-    ) {
+    ) -> Result<()> {
         scratch.clear();
         self.template.render(scratch, stream);
         scratch.extend_from_slice(line_data);
         if !line_data.ends_with(b"\n") {
             scratch.push(b'\n');
         }
-        // Drop-on-error: never block service output
-        let _ = self.inner.write(stream, scratch).await;
+        self.inner.write(stream, scratch).await
     }
 }
 
@@ -390,14 +393,15 @@ impl LogSink for PrefixSink {
                 let chunk = &bytes[start..i]; // exclude the \n itself
                 if buf.data.is_empty() {
                     // Fast path: entire line in one chunk
-                    self.write_prefixed_line(stream, chunk, &mut scratch).await;
+                    self.write_prefixed_line(stream, chunk, &mut scratch)
+                        .await?;
                 } else {
                     buf.data.extend_from_slice(chunk);
                     let line_data: Vec<u8> = std::mem::take(&mut buf.data);
                     // Restore capacity for reuse
                     buf.data = Vec::with_capacity(max_len);
                     self.write_prefixed_line(stream, &line_data, &mut scratch)
-                        .await;
+                        .await?;
                 }
                 start = i + 1;
             }
@@ -413,7 +417,7 @@ impl LogSink for PrefixSink {
             let line_data: Vec<u8> = std::mem::take(&mut buf.data);
             buf.data = Vec::with_capacity(max_len);
             self.write_prefixed_line(stream, &line_data, &mut scratch)
-                .await;
+                .await?;
         }
 
         Ok(())
@@ -421,6 +425,7 @@ impl LogSink for PrefixSink {
 
     async fn flush(&self) -> Result<()> {
         let mut scratch = Vec::with_capacity(256);
+        let mut first_error = None;
 
         // Flush stdout partial line
         {
@@ -429,8 +434,13 @@ impl LogSink for PrefixSink {
                 let max_len = buf.max_line_length;
                 let line_data: Vec<u8> = std::mem::take(&mut buf.data);
                 buf.data = Vec::with_capacity(max_len);
-                self.write_prefixed_line(LogStream::Stdout, &line_data, &mut scratch)
-                    .await;
+                if let Err(e) = self
+                    .write_prefixed_line(LogStream::Stdout, &line_data, &mut scratch)
+                    .await
+                    && first_error.is_none()
+                {
+                    first_error = Some(e);
+                }
             }
         }
 
@@ -441,12 +451,21 @@ impl LogSink for PrefixSink {
                 let max_len = buf.max_line_length;
                 let line_data: Vec<u8> = std::mem::take(&mut buf.data);
                 buf.data = Vec::with_capacity(max_len);
-                self.write_prefixed_line(LogStream::Stderr, &line_data, &mut scratch)
-                    .await;
+                if let Err(e) = self
+                    .write_prefixed_line(LogStream::Stderr, &line_data, &mut scratch)
+                    .await
+                    && first_error.is_none()
+                {
+                    first_error = Some(e);
+                }
             }
         }
 
-        self.inner.flush().await
+        let flushed = self.inner.flush().await;
+        match first_error {
+            Some(e) => Err(e),
+            None => flushed,
+        }
     }
 }
 
@@ -591,8 +610,8 @@ mod tests {
         let sink = make_prefix_sink(mock.clone());
 
         mock.set_fail(true);
-        // Should not panic or return error even though inner fails
-        sink.write(LogStream::Stdout, b"fail\n").await.unwrap();
+        // The failure is reported (instead of being swallowed silently) ...
+        assert!(sink.write(LogStream::Stdout, b"fail\n").await.is_err());
 
         // After clearing failure, should work again
         mock.set_fail(false);
@@ -834,7 +853,7 @@ mod tests {
 
         sink.write(LogStream::Stdout, b"buffered").await.unwrap();
         mock.set_fail(true);
-        sink.write(LogStream::Stdout, b"-end\n").await.unwrap();
+        assert!(sink.write(LogStream::Stdout, b"-end\n").await.is_err());
         mock.set_fail(false);
 
         // Buffer should be cleared after error, no leftover data
@@ -850,8 +869,8 @@ mod tests {
         let sink = make_prefix_sink_with_max(mock.clone(), 4);
 
         mock.set_fail(true);
-        // Exceeds max → force flush → inner error → data dropped
-        sink.write(LogStream::Stdout, b"XXXXXX").await.unwrap();
+        // Exceeds max → force flush → inner error → reported, data dropped
+        assert!(sink.write(LogStream::Stdout, b"XXXXXX").await.is_err());
         mock.set_fail(false);
 
         // Should recover cleanly

@@ -141,10 +141,17 @@ pub struct RestartOptions {
     pub start: StartOptions,
 }
 
+/// Lines returned by `GET /services/{name}/log` when `lines` is not given.
+pub const DEFAULT_LOG_LINES: u64 = 50;
+/// Upper limit of the `lines` parameter, whatever the client asks for.
+pub const MAX_LOG_LINES: u64 = 100_000;
+
 /// Query parameters for log streaming
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LogQuery {
-    /// Number of lines to show from the end (like tail -n)
+    /// Number of lines to show from the end (like tail -n).
+    /// Defaults to [`DEFAULT_LOG_LINES`], capped at [`MAX_LOG_LINES`]; at most
+    /// the last [`crate::log_collector::reader::MAX_TAIL_BYTES`] are read.
     #[serde(default)]
     pub lines: Option<u64>,
     /// Follow mode - stream new lines as they appear (like tail -f)

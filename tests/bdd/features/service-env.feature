@@ -146,9 +146,9 @@ Feature: Service Environment Variables
 
   Scenario: Service with missing required EnvironmentFile fails then recovers when file is created
     # This test verifies that:
-    # 1. A service with a required (non-optional) EnvironmentFile that doesn't exist goes to Failed state
+    # 1. A service with a required (non-optional) EnvironmentFile that doesn't exist keeps
+    #    retrying its start (Backoff, Restart=always by default)
     # 2. When the EnvironmentFile is created, the service automatically recovers and transitions to Running
-    # This works because Failed services are periodically retried by the supervisor
     Given a running supervisor
     When I delete the directory "/tmp/runr-env-missing"
     And I add a service file "env-missing-test.service" with:
@@ -162,7 +162,8 @@ Feature: Service Environment Variables
       Directory=/tmp/runr-env-missing
       """
     And I trigger a units refresh
-    Then the service "env-missing-test" status should be "Failed"
+    Then the service "env-missing-test" status should be "Backoff"
+    And the service "env-missing-test" restart count should be at least 1
     When I add a file "/tmp/runr-env-missing/required.env" with:
       """
       REQUIRED_VAR=now_exists
@@ -219,3 +220,37 @@ Feature: Service Environment Variables
     And I trigger a units refresh
     Then the service "env-braces-unique" status should be "Running"
     And the log file "/tmp/runr-env-braces-unique/output.log" should contain "args: --flag1 --flag2"
+
+  Scenario: Environment values with spaces are quoted like in systemd
+    Given a running supervisor
+    When I delete the directory "/tmp/runr-env-spaces"
+    # Quotes keep the words of one assignment together. They used to be split
+    # into `A="one`, `two"` and so on: the quotes ended up in the value.
+    When I add a service file "env-spaces.service" with:
+      """
+      [Service]
+      ExecStart=/bin/sh -c "echo \"A=[$A] B=[$B] C=[$C]\" > /tmp/runr-env-spaces/output.log; sleep 100"
+      Autostart=yes
+      Environment="A=one two" B="three four" C='five six'
+
+      [Log]
+      Directory=/tmp/runr-env-spaces
+      """
+    And I trigger a units refresh
+    Then the service "env-spaces" status should be "Running"
+    And the log file "/tmp/runr-env-spaces/output.log" should contain "A=[one two] B=[three four] C=[five six]"
+
+  Scenario: A variable without an assignment is a configuration error
+    Given a running supervisor
+    # `TYPO` has no value. It used to be dropped without a word and the service
+    # ran with another environment than the one written in the unit file.
+    When I add an invalid service file "env-typo.service" with:
+      """
+      [Service]
+      ExecStart=/bin/sh -c "sleep 100"
+      Autostart=yes
+      Environment=TYPO B=2
+      """
+    And I run "runr daemon-reload" expecting failure
+    Then the command output should contain "env-typo.service"
+    And the command output should contain "'TYPO' is not a NAME=VALUE assignment"

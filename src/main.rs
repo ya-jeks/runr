@@ -2,15 +2,137 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use anyhow::Result;
 use clap::Parser;
-use runr::http::dto::ActionState;
+use runr::http::dto::{ActionState, RunrHttpApi};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 use tracing_subscriber::EnvFilter;
 mod cli;
+
+/// Prevents two supervisors from managing the same units at the same time.
+///
+/// The lock is an `flock` on a file in runr's log directory. When the directory
+/// cannot be created or locked for reasons other than "already locked", the
+/// supervisor starts anyway and only warns.
+fn acquire_instance_lock(dir: &Path) -> Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+
+    const LOCK_FILE: &str = "runr.lock";
+
+    let lock_path = dir.join(LOCK_FILE);
+    let acquire = || -> std::io::Result<std::fs::File> {
+        std::fs::create_dir_all(dir)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        // SAFETY: flock(2) only changes the lock state of this file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(file)
+    };
+
+    match acquire() {
+        Ok(file) => {
+            tracing::info!(path = %lock_path.display(), "acquired supervisor instance lock");
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(anyhow::anyhow!(
+            "another runr supervisor already manages these units (lock held: {})",
+            lock_path.display()
+        )),
+        Err(e) => {
+            tracing::warn!(
+                path = %lock_path.display(),
+                error = %e,
+                "cannot create the supervisor instance lock; continuing"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Resolves on SIGINT or SIGTERM.
+async fn termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(sigterm) => Some(sigterm),
+            Err(e) => {
+                tracing::error!(error = %e, "cannot install the SIGTERM handler; only SIGINT will stop runr");
+                None
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(sigterm) => {
+                        sigterm.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Stops every service through the supervisor's shutdown action and waits for
+/// it (at most `budget`). Returns `false` when the shutdown failed or did not
+/// finish in time.
+async fn stop_all_services(api: &Arc<dyn RunrHttpApi>, budget: Duration) -> bool {
+    let ack = match api.shutdown().await {
+        Ok(ack) => ack,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to enqueue the shutdown action");
+            return false;
+        }
+    };
+    let id = ack.action_id;
+    let deadline = Instant::now() + budget;
+    loop {
+        match api.action_status(&id).await {
+            Ok(status) => match status.state {
+                ActionState::Succeeded => {
+                    tracing::info!("shutdown completed successfully");
+                    return true;
+                }
+                ActionState::Failed => {
+                    tracing::error!(action_id = %id, error = ?status.error, "shutdown failed");
+                    return false;
+                }
+                ActionState::Accepted | ActionState::Running => {
+                    // keep waiting
+                }
+            },
+            Err(e) => {
+                tracing::warn!(action_id = %id, error = %e, "failed to poll shutdown status");
+            }
+        }
+        if Instant::now() >= deadline {
+            tracing::error!(
+                action_id = %id,
+                "shutdown did not finish within the budget; exiting anyway"
+            );
+            return false;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -138,6 +260,14 @@ async fn main() -> Result<()> {
                 std::env::set_var("RUNR_CGROUP_DIR", cgroup_dir);
                 std::env::set_var("RUNR_PROC_DIR", proc_dir);
             }
+            // Take the API port and the instance lock before starting anything:
+            // a port that cannot be bound, or a second supervisor on the same
+            // units, must not get as far as launching services.
+            let addr = cli.http_listen_api.clone();
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            let _instance_lock = acquire_instance_lock(Path::new(log_dir))?;
+            tracing::info!(%addr, "HTTP API listening");
+
             // Shared dependencies: FS repository
             let fs_repo = Arc::new(
                 runr::repository::fs::FsUnitRepository::try_new_with_history(&root, log_dir)
@@ -154,6 +284,9 @@ async fn main() -> Result<()> {
             let manager = Arc::new(
                 runr::orchestration::UnitManager::bootstrap(repo.clone(), scheduler).await?,
             );
+            // The supervisor knows how long the slowest service may need to stop.
+            let shutdown_budget = manager.supervisor().shutdown_timeout() + Duration::from_secs(10);
+            let halt = manager.shutdown_signal().subscribe();
 
             // HTTP API: build Router and start server
             let time: Arc<dyn runr::orchestration::TimeProvider> = time_provider;
@@ -217,70 +350,51 @@ async fn main() -> Result<()> {
                 None
             };
 
-            // HTTP API listen address
-            let addr = cli.http_listen_api.clone();
-            tracing::info!(%addr, "HTTP API listening");
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
-
-            axum::serve(listener, app)
+            let exit_code = Arc::new(AtomicI32::new(0));
+            let exit_code_of_signal = Arc::clone(&exit_code);
+            let api_for_shutdown = Arc::clone(&api);
+            let serve_result = axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
-                    #[cfg(unix)]
-                    {
-                        use tokio::signal::unix::{signal, SignalKind};
-                        let mut sigterm = signal(SignalKind::terminate()).expect("sigterm handler");
-                        tokio::select! {
-                            _ = tokio::signal::ctrl_c() => {},
-                            _ = sigterm.recv() => {},
+                    // Either a termination signal, or a shutdown requested from
+                    // inside (Restart=halt, POST /daemon/shutdown).
+                    let requested_code = tokio::select! {
+                        code = halt.wait() => {
+                            tracing::error!(exit_code = code, "halt requested: stopping all services and shutting down");
+                            code
                         }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = tokio::signal::ctrl_c().await;
-                    }
-                    tracing::info!("shutdown signal received; invoking supervisor shutdown");
-                    // Request graceful shutdown of all services and wait until finished (or timeout)
-                    if let Ok(ack) = api.shutdown().await {
-                        let id = ack.action_id.clone();
-                        let timeout = Duration::from_secs(15);
-                        let start = Instant::now();
-                        loop {
-                            if start.elapsed() >= timeout {
-                                tracing::warn!(action_id=%id, "shutdown wait timeout reached; proceeding to exit");
-                                break;
-                            }
-                            match api.action_status(&id).await {
-                                Ok(status) => {
-                                    match status.state {
-                                        ActionState::Succeeded => {
-                                            tracing::info!(action_id=%id, "shutdown completed successfully");
-                                            break;
-                                        }
-                                        ActionState::Failed => {
-                                            tracing::error!(action_id=%id, error=?status.error, "shutdown failed");
-                                            break;
-                                        }
-                                        ActionState::Accepted | ActionState::Running => {
-                                            // keep waiting
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(action_id=%id, error=%e, "failed to poll shutdown status");
-                                }
-                            }
-                            sleep(Duration::from_millis(200)).await;
+                        _ = termination_signal() => {
+                            tracing::info!("shutdown signal received; invoking supervisor shutdown");
+                            0
                         }
-                    } else {
-                        tracing::error!("failed to enqueue shutdown action");
-                    }
+                    };
+                    // Wait as long as the slowest service is allowed to stop.
+                    let clean = stop_all_services(&api_for_shutdown, shutdown_budget).await;
                     // Shutdown syslog server if running
                     if let Some(ref syslog) = syslog_server {
                         tracing::info!("shutting down syslog server");
                         syslog.shutdown();
                     }
+                    let code = if requested_code != 0 {
+                        requested_code
+                    } else if clean {
+                        0
+                    } else {
+                        1
+                    };
+                    exit_code_of_signal.store(code, Ordering::SeqCst);
                 })
-                .await?;
-            tracing::info!("supervisor is down now");
+                .await;
+            if let Err(e) = serve_result {
+                // The API server died: do not leave the started services behind.
+                tracing::error!(error = %e, "HTTP server failed; stopping all services");
+                let _ = stop_all_services(&api, shutdown_budget).await;
+                return Err(e.into());
+            }
+            let code = exit_code.load(Ordering::SeqCst);
+            tracing::info!(exit_code = code, "supervisor is down now");
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         cli::Command::BddTest {
             test_binary,
@@ -383,7 +497,7 @@ async fn main() -> Result<()> {
                 cmd.env("RUST_LOG", rust_log);
             }
             cmd.env("RUNR_MODE_EMBEDDED", "1");
-            cmd.env("RUNR_HTTP_API", format!("http://{}", &cli.http_listen_api));
+            cmd.env("RUNR_HTTP_API", format!("http://{}", cli.http_listen_api));
 
             let status = cmd.status()?;
             let exit_code = status.code().unwrap_or(1);

@@ -3,18 +3,35 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use crate::http::controllers::action_runner::ActionRunner;
-use crate::http::controllers::normalize_name;
+use crate::http::controllers::{unit_file_error, unit_name};
 use crate::http::dto::{
     ActionAck, ApiError, ApiResult, DisableTimerOptions, EnableTimerOptions, TimerRunRecordDto,
     TimerStatusDto, UnitKind, UnitName,
 };
-use crate::repository::{TimerRuntimeState, UnitRepository};
+use crate::orchestration::UnitManager;
+use crate::repository::{TimerRunOutcome, TimerRuntimeState, UnitRepository};
+
+/// Marks the timer `Started` and, when the manager is known, gives it a task:
+/// a timer with `Autostart=no` has none until then.
+async fn activate_timer(
+    repo: &Arc<dyn UnitRepository>,
+    manager: &Option<Arc<UnitManager>>,
+    name: &str,
+) -> anyhow::Result<()> {
+    match manager {
+        Some(manager) => manager.start_timer(name).await,
+        None => repo.start_timer(name).await,
+    }
+}
 
 /// Controller for managing timers
 #[derive(Clone)]
 pub struct TimersController {
     repo: Arc<dyn UnitRepository>,
     action_runner: ActionRunner,
+    /// Knows which timers have a task: with it `start` also schedules a timer
+    /// that has none. `None` where only the repository is at hand (tests).
+    manager: Option<Arc<UnitManager>>,
 }
 
 impl TimersController {
@@ -22,7 +39,14 @@ impl TimersController {
         Self {
             repo,
             action_runner,
+            manager: None,
         }
+    }
+
+    /// Lets `start` schedule a timer that is not scheduled (`Autostart=no`).
+    pub fn with_manager(mut self, manager: Arc<UnitManager>) -> Self {
+        self.manager = Some(manager);
+        self
     }
 
     fn map_timer_status(
@@ -47,7 +71,7 @@ impl TimersController {
     }
 
     pub async fn timer_status(&self, name: &str, now: DateTime<Utc>) -> ApiResult<TimerStatusDto> {
-        let name = normalize_name(name, ".timer");
+        let name = unit_name(name, ".timer")?;
         let state = self
             .repo
             .timer_state(&name)
@@ -73,14 +97,24 @@ impl TimersController {
             .get_timer_history(&name)
             .await
             .map_err(ApiError::internal)?;
-        let last_run = history.last().map(|r| r.fired_at);
-        Ok(Self::map_timer_status(
-            name.to_string(),
-            state,
-            next,
-            last_run,
-            target,
-        ))
+        // The last run that was started: a skipped firing is not one.
+        let last_run = history
+            .iter()
+            .rev()
+            .find(|r| r.outcome() == TimerRunOutcome::Started)
+            .map(|r| r.fired_at);
+        // "Enabled" is what `enable`/`disable` write into the unit file.
+        let enabled = self
+            .repo
+            .get_timer(&name)
+            .await
+            .map_err(ApiError::internal)?
+            .and_then(|t| t.timer.autostart)
+            .unwrap_or(true);
+
+        let mut status = Self::map_timer_status(name.to_string(), state, next, last_run, target);
+        status.enabled = Some(enabled);
+        Ok(status)
     }
 
     pub async fn list_timer_statuses(&self, now: DateTime<Utc>) -> ApiResult<Vec<TimerStatusDto>> {
@@ -97,18 +131,20 @@ impl TimersController {
             .collect())
     }
 
+    /// Starts the timer: sets its state and gives it a task, so that it fires.
     pub async fn start_timer(&self, name: &str) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".timer");
+        let name = unit_name(name, ".timer")?;
         let repo = self.repo.clone();
+        let manager = self.manager.clone();
         self.action_runner
             .run("start_timer enqueued", move || async move {
-                repo.start_timer(&name).await
+                activate_timer(&repo, &manager, &name).await
             })
             .await
     }
 
     pub async fn stop_timer(&self, name: &str) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".timer");
+        let name = unit_name(name, ".timer")?;
         let repo = self.repo.clone();
         self.action_runner
             .run("stop_timer enqueued", move || async move {
@@ -117,13 +153,35 @@ impl TimersController {
             .await
     }
 
+    /// Writes `Autostart=` into the unit file of the timer and reloads the
+    /// repository. The change reaches the running timer with the next
+    /// `daemon-reload`.
+    async fn set_autostart(&self, name: &str, enabled: bool) -> ApiResult<()> {
+        let unit_file = format!("{}.timer", name);
+        self.repo
+            .set_unit_autostart(&unit_file, enabled)
+            .await
+            .map_err(|e| unit_file_error(e, UnitKind::Timer, name))?;
+
+        // Refresh repository to pick up the change
+        self.repo.refresh().await.map_err(ApiError::internal)?;
+        Ok(())
+    }
+
+    /// Enable a timer: set `Autostart=yes` on disk, optionally start it now.
+    ///
+    /// Without the unit file `enable` only started the timer with `--now` and did
+    /// nothing otherwise, and `is-enabled` reported every timer as enabled.
     pub async fn enable_timer(&self, name: &str, opts: EnableTimerOptions) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".timer");
+        let name = unit_name(name, ".timer")?;
+        self.set_autostart(&name, true).await?;
+
         let repo = self.repo.clone();
+        let manager = self.manager.clone();
         self.action_runner
             .run("enable enqueued", move || async move {
                 if opts.now {
-                    repo.start_timer(&name).await?;
+                    activate_timer(&repo, &manager, &name).await?;
                 }
                 Ok(())
             })
@@ -135,7 +193,9 @@ impl TimersController {
         name: &str,
         opts: DisableTimerOptions,
     ) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".timer");
+        let name = unit_name(name, ".timer")?;
+        self.set_autostart(&name, false).await?;
+
         let repo = self.repo.clone();
         self.action_runner
             .run("disable enqueued", move || async move {
@@ -148,7 +208,7 @@ impl TimersController {
     }
 
     pub async fn timer_history(&self, name: &str) -> ApiResult<Vec<TimerRunRecordDto>> {
-        let name = normalize_name(name, ".timer");
+        let name = unit_name(name, ".timer")?;
         let history = self
             .repo
             .get_timer_history(&name)
@@ -156,12 +216,16 @@ impl TimersController {
             .map_err(ApiError::internal)?;
         Ok(history
             .into_iter()
-            .map(|r| TimerRunRecordDto {
-                timer_name: r.timer_name,
-                service_name: r.service_name,
-                fired_at: r.fired_at,
-                success: r.success,
-                error: r.error,
+            .map(|r| {
+                let outcome = r.outcome();
+                TimerRunRecordDto {
+                    timer_name: r.timer_name,
+                    service_name: r.service_name,
+                    fired_at: r.fired_at,
+                    success: r.success,
+                    error: r.error,
+                    outcome: Some(outcome),
+                }
             })
             .collect())
     }
@@ -257,6 +321,29 @@ mod tests {
 
         let timers = controller.list_timers().await.unwrap();
         assert_eq!(timers, vec!["backup"]);
+    }
+
+    #[tokio::test]
+    async fn should_reject_a_name_that_is_not_a_unit_name() {
+        // axum decodes `%2F` into `/`: the router alone lets a path through as
+        // the name of a unit.
+        let repo: Arc<dyn UnitRepository> = Arc::new(DummyRepo);
+        let time = Arc::new(FixedTime);
+        let runner = ActionRunner::new(ActionRegistry::new(), time.clone());
+        let controller = TimersController::new(repo, runner);
+
+        for name in ["../x", "..", "", "a/b"] {
+            let err = controller
+                .timer_status(name, time.now_utc())
+                .await
+                .expect_err(name);
+            assert!(
+                matches!(err, ApiError::InvalidRequest { .. }),
+                "{name:?}: {err}"
+            );
+            let err = controller.start_timer(name).await.expect_err(name);
+            assert!(matches!(err, ApiError::InvalidRequest { .. }), "{name:?}");
+        }
     }
 
     #[tokio::test]

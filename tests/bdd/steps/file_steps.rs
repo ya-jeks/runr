@@ -320,6 +320,49 @@ async fn then_supervisor_output_should_contain(world: &mut SupervisorWorld, cont
     );
 }
 
+/// Polls the file until it contains a PID: a process that was just started writes
+/// its file a few milliseconds after the service is reported `Running`.
+#[then(expr = "the file {string} should match a PID with wait {int} seconds")]
+async fn then_file_should_match_pid_with_wait(
+    world: &mut SupervisorWorld,
+    path: String,
+    secs: u64,
+) {
+    let start = std::time::Instant::now();
+    let mut last_error = String::new();
+    while start.elapsed() < Duration::from_secs(secs) {
+        match read_pid_from_file(world, &path).await {
+            Ok(pid) => {
+                assert!(pid > 0, "File {} contains invalid PID {}", path, pid);
+                return;
+            }
+            Err(e) => last_error = e,
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    panic!(
+        "File {} does not contain a PID within {} seconds: {}",
+        path, secs, last_error
+    );
+}
+
+async fn read_pid_from_file(
+    world: &mut SupervisorWorld,
+    path: &str,
+) -> std::result::Result<i32, String> {
+    let tester = world.get_tester().await;
+    let content = tester
+        .artifact_read(path)
+        .map_err(|e| format!("failed to read file {path}: {e}"))?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(format!("file {path} is empty"));
+    }
+    trimmed
+        .parse::<i32>()
+        .map_err(|_| format!("file {path} does not contain a valid PID: '{trimmed}'"))
+}
+
 #[then(expr = "the file {string} should match a PID")]
 async fn then_file_should_match_pid(world: &mut SupervisorWorld, path: String) {
     let tester = world.get_tester().await;

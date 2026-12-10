@@ -244,7 +244,7 @@ Feature: OnStartupSec Timer Trigger
       [Timer]
       OnStartupSec=0s
       """
-    And I trigger a units refresh
+    And I trigger a units refresh ignoring config errors
     And I wait for 3 seconds
     Then the artifact "/tmp/runr_startup_zero" should not exist
 
@@ -322,7 +322,7 @@ Feature: OnStartupSec Timer Trigger
       [Timer]
       OnStartupSec=invalid
       """
-    And I trigger a units refresh
+    And I trigger a units refresh ignoring config errors
     And I wait for 3 seconds
     Then the artifact "/tmp/runr_startup_invalid" should not exist
 
@@ -342,7 +342,7 @@ Feature: OnStartupSec Timer Trigger
       [Timer]
       OnStartupSec=-5s
       """
-    And I trigger a units refresh
+    And I trigger a units refresh ignoring config errors
     And I wait for 3 seconds
     Then the artifact "/tmp/runr_startup_negative" should not exist
 
@@ -438,7 +438,7 @@ Feature: OnStartupSec Timer Trigger
       [Timer]
       OnStartupSec=2s
       """
-    And I trigger a units refresh
+    And I trigger a units refresh ignoring config errors
     Then the artifact "/tmp/runr_startup_autostart_yes" should exist with wait 5 seconds
     And the artifact "/tmp/runr_startup_autostart_yes" should contain exactly 1 line
 
@@ -477,6 +477,6 @@ Feature: OnStartupSec Timer Trigger
       [Timer]
       OnStartupSec=
       """
-    And I trigger a units refresh
+    And I trigger a units refresh ignoring config errors
     And I wait for 3 seconds
     Then the artifact "/tmp/runr_startup_empty" should not exist

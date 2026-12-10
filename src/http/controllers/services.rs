@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::common::metrics::MetricsProvider;
 use crate::config::service::{ServiceSection, ServiceType};
 use crate::http::controllers::action_runner::ActionRunner;
-use crate::http::controllers::normalize_name;
+use crate::http::controllers::{unit_file_error, unit_name};
 use crate::http::dto::{
     ActionAck, ApiError, ApiResult, DisableServiceOptions, EnableServiceOptions, KillScope,
     KillSignal, LogInfoResponse, RestartOptions, ServiceStatusDto, StartOptions, StopOptions,
@@ -117,7 +117,7 @@ impl ServicesController {
     }
 
     pub async fn service_status(&self, name: &str) -> ApiResult<ServiceStatusDto> {
-        let name = normalize_name(name, ".service");
+        let name = unit_name(name, ".service")?;
         let st = self
             .supervisor
             .status(&name)
@@ -195,7 +195,7 @@ impl ServicesController {
     }
 
     pub async fn start_service(&self, name: &str, _opts: StartOptions) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".service");
+        let name = unit_name(name, ".service")?;
         let sup = self.supervisor.clone();
         self.action_runner
             .run(
@@ -206,7 +206,7 @@ impl ServicesController {
     }
 
     pub async fn stop_service(&self, name: &str, _opts: StopOptions) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".service");
+        let name = unit_name(name, ".service")?;
         let sup = self.supervisor.clone();
         self.action_runner
             .run(
@@ -217,7 +217,7 @@ impl ServicesController {
     }
 
     pub async fn restart_service(&self, name: &str, _opts: RestartOptions) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".service");
+        let name = unit_name(name, ".service")?;
         let sup = self.supervisor.clone();
         self.action_runner
             .run("restart enqueued", move || async move {
@@ -229,7 +229,7 @@ impl ServicesController {
     }
 
     pub async fn reload_service(&self, name: &str) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".service");
+        let name = unit_name(name, ".service")?;
         let sup = self.supervisor.clone();
         self.action_runner
             .run(
@@ -239,16 +239,24 @@ impl ServicesController {
             .await
     }
 
+    /// `kill` combines the signal with the scope:
+    ///
+    /// - `hup`: reload the service (`ExecReload`, or `SIGHUP` when it is not set).
+    /// - `term`, `int`: the regular stop sequence (`ExecStop`, `KillMode`), the
+    ///   service ends up `Stopped` and is not restarted.
+    /// - `kill`: `SIGKILL` without a restart. With scope `main` only the main
+    ///   process is killed and its children are left alone; with scope `group`
+    ///   (the default) the whole process group goes.
     pub async fn kill_service(
         &self,
         name: &str,
         sig: KillSignal,
-        _scope: KillScope,
+        scope: KillScope,
     ) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".service");
+        let name = unit_name(name, ".service")?;
         match sig {
             KillSignal::Hup => self.reload_service(&name).await,
-            KillSignal::Term => {
+            KillSignal::Term | KillSignal::Int => {
                 self.stop_service(
                     &name,
                     StopOptions {
@@ -260,17 +268,33 @@ impl ServicesController {
             }
             KillSignal::Kill => {
                 let sup = self.supervisor.clone();
+                let main_only = matches!(scope, KillScope::Main);
                 self.action_runner
-                    .run(
-                        "kill enqueued",
-                        move || async move { sup.kill(&name).await },
-                    )
+                    .run("kill enqueued", move || async move {
+                        if main_only {
+                            sup.kill_main(&name).await
+                        } else {
+                            sup.kill(&name).await
+                        }
+                    })
                     .await
             }
-            _ => Err(ApiError::NotSupported {
-                message: format!("signal {:?} not supported yet by Supervisor", sig),
-            }),
         }
+    }
+
+    /// Writes `Autostart=` into the unit file of the service and reloads the
+    /// repository. The change reaches the running service with the next
+    /// `daemon-reload`.
+    async fn set_autostart(&self, name: &str, enabled: bool) -> ApiResult<()> {
+        let unit_file = format!("{}.service", name);
+        self.repo
+            .set_unit_autostart(&unit_file, enabled)
+            .await
+            .map_err(|e| unit_file_error(e, UnitKind::Service, name))?;
+
+        // Refresh repository to pick up the change
+        self.repo.refresh().await.map_err(ApiError::internal)?;
+        Ok(())
     }
 
     /// Enable a service (set Autostart=yes on disk, optionally start)
@@ -279,16 +303,8 @@ impl ServicesController {
         name: &str,
         opts: EnableServiceOptions,
     ) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".service");
-        let unit_file = format!("{}.service", name);
-
-        self.repo
-            .set_unit_autostart(&unit_file, true)
-            .await
-            .map_err(ApiError::internal)?;
-
-        // Refresh repository to pick up the change
-        self.repo.refresh().await.map_err(ApiError::internal)?;
+        let name = unit_name(name, ".service")?;
+        self.set_autostart(&name, true).await?;
 
         if opts.now {
             // Also start the service
@@ -312,16 +328,8 @@ impl ServicesController {
         name: &str,
         opts: DisableServiceOptions,
     ) -> ApiResult<ActionAck> {
-        let name = normalize_name(name, ".service");
-        let unit_file = format!("{}.service", name);
-
-        self.repo
-            .set_unit_autostart(&unit_file, false)
-            .await
-            .map_err(ApiError::internal)?;
-
-        // Refresh repository to pick up the change
-        self.repo.refresh().await.map_err(ApiError::internal)?;
+        let name = unit_name(name, ".service")?;
+        self.set_autostart(&name, false).await?;
 
         if opts.now {
             // Also stop the service
@@ -341,7 +349,7 @@ impl ServicesController {
 
     /// Get log directory information for a service
     pub async fn service_log_info(&self, name: &str) -> ApiResult<LogInfoResponse> {
-        let name = normalize_name(name, ".service");
+        let name = unit_name(name, ".service")?;
 
         // Check service exists
         let _ = self
@@ -509,6 +517,7 @@ mod tests {
                 pgid: None,
                 last_known_pid: None,
                 restarts: 0,
+                stop_timeout: std::time::Duration::from_secs(10),
                 last_state_change_at: now - chrono::Duration::seconds(100),
                 running_since: Some(now - chrono::Duration::seconds(100)),
                 down_since: None,
@@ -532,6 +541,56 @@ mod tests {
         fn started_at(&self) -> DateTime<Utc> {
             Utc::now()
         }
+    }
+
+    fn controller(repo: Arc<dyn UnitRepository>) -> ServicesController {
+        let time = Arc::new(FixedTime);
+        let metrics = Arc::new(MetricsProvider::new(time.clone()));
+        let sup: Arc<Box<dyn Supervisor + Send>> = Arc::new(Box::new(DummySup));
+        let runner = ActionRunner::new(ActionRegistry::new(), time.clone());
+        ServicesController::new(repo, sup, time, metrics, runner)
+    }
+
+    #[tokio::test]
+    async fn should_reject_a_name_that_is_not_a_unit_name() {
+        // axum decodes `%2F` into `/`: the router alone lets a path through as
+        // the name of a unit.
+        let controller = controller(Arc::new(DummyRepo));
+
+        for name in ["../x", "..", "", "a/b"] {
+            let err = controller.service_status(name).await.expect_err(name);
+            assert!(
+                matches!(err, ApiError::InvalidRequest { .. }),
+                "{name:?}: {err}"
+            );
+            let err = controller
+                .enable_service(name, EnableServiceOptions { now: false })
+                .await
+                .expect_err(name);
+            assert!(matches!(err, ApiError::InvalidRequest { .. }), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn should_report_an_unknown_unit_on_enable_as_not_found() {
+        use crate::repository::fs::FsUnitRepository;
+
+        let dir = tempfile::tempdir().unwrap();
+        let controller = controller(Arc::new(
+            FsUnitRepository::try_new(dir.path()).await.unwrap(),
+        ));
+
+        let err = controller
+            .enable_service("missing", EnableServiceOptions { now: false })
+            .await
+            .expect_err("the unit does not exist");
+
+        // Used to be an internal error (500) for a name that is simply unknown.
+        assert!(
+            matches!(err, ApiError::NotFound { ref name, .. } if name == "missing"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

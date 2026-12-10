@@ -1,5 +1,6 @@
 //! Unix socket syslog server.
 
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -40,10 +41,22 @@ impl SyslogServer {
 
     /// Run the syslog server (infinite loop receiving messages).
     pub async fn run(&self) -> Result<()> {
-        // Remove old socket if it exists
-        if self.socket_path.exists() {
-            std::fs::remove_file(&self.socket_path)
-                .with_context(|| format!("failed to remove old socket: {:?}", self.socket_path))?;
+        // A stale socket of a previous run is replaced. Anything else at that path
+        // (a regular file, another daemon's live socket) is left alone.
+        match std::fs::symlink_metadata(&self.socket_path) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                std::fs::remove_file(&self.socket_path).with_context(|| {
+                    format!("failed to remove old socket: {:?}", self.socket_path)
+                })?;
+            }
+            Ok(_) => anyhow::bail!(
+                "refusing to replace {} (not a socket) with the syslog socket",
+                self.socket_path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to inspect {:?}", self.socket_path));
+            }
         }
 
         // Create parent directory if needed
@@ -56,6 +69,22 @@ impl SyslogServer {
 
         let socket = UnixDatagram::bind(&self.socket_path)
             .with_context(|| format!("failed to bind socket: {:?}", self.socket_path))?;
+
+        // Same as /dev/log of a regular syslog daemon: writable for every user in
+        // the container, so that services running as `User=` can send their logs.
+        // A socket created with the default umask (0755) would reject them.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) =
+                std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o666))
+            {
+                warn!(
+                    path = %self.socket_path.display(),
+                    error = %e,
+                    "cannot make the syslog socket writable for every user; services running as another user may fail to log"
+                );
+            }
+        }
 
         info!(path = %self.socket_path.display(), "syslog server started");
 
@@ -233,6 +262,46 @@ mod tests {
         // Wait for server to stop
         let result = tokio::time::timeout(Duration::from_secs(2), handle).await;
         assert!(result.is_ok(), "server should shutdown within timeout");
+    }
+
+    #[tokio::test]
+    async fn should_replace_stale_socket_and_make_it_writable_for_everyone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let config = create_test_config(&temp_dir);
+        let socket_path = config.listen.clone();
+
+        // A regular file at the socket path must not be deleted.
+        std::fs::write(&socket_path, b"not a socket").expect("write file");
+        let server = SyslogServer::new(config).expect("should create server");
+        let err = server
+            .run()
+            .await
+            .expect_err("must refuse to replace a regular file");
+        assert!(err.to_string().contains("refusing to replace"), "{err}");
+        assert_eq!(std::fs::read(&socket_path).unwrap(), b"not a socket");
+        std::fs::remove_file(&socket_path).unwrap();
+
+        // A stale socket of a previous run is replaced.
+        let stale = UnixDatagram::bind(&socket_path).expect("bind stale socket");
+        drop(stale);
+
+        let config = create_test_config(&temp_dir);
+        let server = Arc::new(SyslogServer::new(config).expect("should create server"));
+        let server_clone = server.clone();
+        let handle = tokio::spawn(async move { server_clone.run().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mode = std::fs::metadata(&socket_path)
+            .expect("socket exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o666, "services of other users must be able to write");
+
+        server.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 
     #[tokio::test]

@@ -43,6 +43,18 @@ mod tests {
     }
 
     #[test]
+    fn should_reject_a_line_without_an_equal_sign() {
+        use crate::config::parser::TimerParseError as ParseError;
+
+        // `Autostart no` used to be ignored and the timer was started anyway.
+        let err = Timer::parse_from_str("[Timer]\nOnCalendar=daily\nAutostart no\n").unwrap_err();
+        assert!(
+            matches!(err, ParseError::NotAnAssignment(ref line) if line == "Autostart no"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn should_support_seconds_resolution() {
         let spec = parse_on_calendar("*-*-* 14:00:05").unwrap();
         assert_eq!(spec.second, 5);

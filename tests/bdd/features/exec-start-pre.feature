@@ -59,6 +59,8 @@ Feature: ExecStartPre Implementation
       """
     And I trigger a units refresh
     Then the service "pre-start-restart" status should be "Backoff"
+    # The service used to stay in Backoff forever: the restart must really happen.
+    And the service "pre-start-restart" restart count should be at least 2
 
   Scenario: Errors in ExecStartPre are ignored if it starts with "-"
     Given a running supervisor

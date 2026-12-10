@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use crate::orchestration::core::service_starter::ServiceStarter;
 use crate::orchestration::time::TimeProvider;
-use crate::repository::{TimerRunRecord, TimerRuntimeState, UnitRepository};
+use crate::repository::{TimerRunOutcome, TimerRunRecord, TimerRuntimeState, UnitRepository};
 
 /// Timer scheduler: activates timers and spawns background tasks which
 /// send `Start` command to target services when time comes.
@@ -91,7 +91,7 @@ impl TimerScheduler for DefaultTimerScheduler {
             handles.insert(tname, handle);
             activated += 1;
         }
-        warn!(
+        info!(
             activated = activated,
             "scheduler: timers activated and scheduled"
         );
@@ -155,36 +155,72 @@ impl TimerScheduler for DefaultTimerScheduler {
                             continue;
                         }
                     }
-                    // Try to start the target service
-                    let start_res = starter_cloned.start(&p.service_name).await;
+                    // A service that is still busy with its previous start is not
+                    // started again: the command would be ignored anyway. The
+                    // history says so instead of showing a run that did not
+                    // happen.
+                    let busy = starter_cloned.is_active(&p.service_name).await == Some(true);
+                    let (outcome, error) = if busy {
+                        info!(service=%p.service_name, timer=%tname, "timer fired, but the service is still running: start skipped");
+                        (TimerRunOutcome::Skipped, None)
+                    } else {
+                        // The timestamp of the previous run has to go before the
+                        // start, not after it: a service that exits at once gets
+                        // a new one the moment it is done, and clearing that one
+                        // left an OnUnitInactiveSec timer without a next run.
+                        if let Err(e) = repo_cloned
+                            .clear_service_inactive_since(&p.service_name)
+                            .await
+                        {
+                            warn!(error=%e, service=%p.service_name, "failed to clear service_inactive_since");
+                        }
+                        match starter_cloned.start(&p.service_name).await {
+                            Ok(()) => (TimerRunOutcome::Started, None),
+                            Err(e) => (TimerRunOutcome::Failed, Some(e.to_string())),
+                        }
+                    };
 
                     let record = TimerRunRecord {
                         timer_name: tname.clone(),
                         service_name: p.service_name.clone(),
                         fired_at: time.now_utc(),
-                        success: start_res.is_ok(),
-                        error: start_res.as_ref().err().map(|e| e.to_string()),
+                        success: outcome != TimerRunOutcome::Failed,
+                        error: error.clone(),
+                        outcome: Some(outcome),
                     };
 
                     if let Err(e) = repo_cloned.record_timer_run(record).await {
                         warn!(error=%e, timer=%tname, "failed to record timer run history");
                     }
 
-                    if let Err(e) = start_res {
-                        warn!(error=%e, service=%p.service_name, timer=%p.source_timer, "failed to start service from scheduler");
-                    } else {
-                        info!(service=%p.service_name, timer=%p.source_timer, when=%p.when.to_rfc3339(), "timer fired -> start service");
-                        // Mark OnStartupSec as fired for this timer (enables OnUnitInactiveSec)
-                        if let Err(e) = repo_cloned.set_timer_startup_fired(&tname, true).await {
-                            warn!(error=%e, timer=%tname, "failed to set timer_startup_fired");
+                    match outcome {
+                        TimerRunOutcome::Failed => {
+                            if let Some(e) = error {
+                                warn!(error=%e, service=%p.service_name, timer=%p.source_timer, "failed to start service from scheduler");
+                            }
+                            // Nothing is running, so nothing will record an exit:
+                            // try again after the usual delay. (The old timestamp
+                            // used to stay due, and the start was retried in a
+                            // tight loop.)
+                            if let Err(e) = repo_cloned
+                                .set_service_inactive_since(&p.service_name, time.now_utc())
+                                .await
+                            {
+                                warn!(error=%e, service=%p.service_name, "failed to set service_inactive_since");
+                            }
                         }
-                        // Clear service_inactive_since to prevent immediate re-trigger
-                        // It will be set again when the service exits
-                        if let Err(e) = repo_cloned
-                            .clear_service_inactive_since(&p.service_name)
-                            .await
-                        {
-                            warn!(error=%e, service=%p.service_name, "failed to clear service_inactive_since");
+                        TimerRunOutcome::Skipped => {
+                            // The service keeps running: nothing to book. Do not
+                            // ask again right away.
+                            tokio::time::sleep(retry_sleep).await;
+                        }
+                        TimerRunOutcome::Started => {
+                            info!(service=%p.service_name, timer=%p.source_timer, when=%p.when.to_rfc3339(), "timer fired -> start service");
+                            // Mark OnStartupSec as fired for this timer (enables OnUnitInactiveSec)
+                            if let Err(e) = repo_cloned.set_timer_startup_fired(&tname, true).await
+                            {
+                                warn!(error=%e, timer=%tname, "failed to set timer_startup_fired");
+                            }
                         }
                     }
                     // Continue to handle the next run
@@ -213,6 +249,10 @@ mod tests {
         timers: Vec<String>,
         // next promise controlled via mutex for test
         promise: Arc<Mutex<Option<ServiceStartPromise>>>,
+        // what the scheduler wrote into the history
+        records: Arc<Mutex<Vec<TimerRunRecord>>>,
+        // when the target service last became inactive
+        inactive_since: Arc<Mutex<Option<chrono::DateTime<Utc>>>>,
     }
 
     #[async_trait::async_trait]
@@ -296,6 +336,28 @@ mod tests {
         async fn list_cgroups(&self) -> Result<Vec<(String, Cgroup)>> {
             Ok(vec![])
         }
+        async fn record_timer_run(&self, record: TimerRunRecord) -> Result<()> {
+            self.records.lock().await.push(record);
+            Ok(())
+        }
+        async fn set_service_inactive_since(
+            &self,
+            _name: &str,
+            at: chrono::DateTime<Utc>,
+        ) -> Result<()> {
+            *self.inactive_since.lock().await = Some(at);
+            Ok(())
+        }
+        async fn get_service_inactive_since(
+            &self,
+            _name: &str,
+        ) -> Result<Option<chrono::DateTime<Utc>>> {
+            Ok(*self.inactive_since.lock().await)
+        }
+        async fn clear_service_inactive_since(&self, _name: &str) -> Result<()> {
+            *self.inactive_since.lock().await = None;
+            Ok(())
+        }
     }
 
     struct CapturingStarter {
@@ -318,6 +380,8 @@ mod tests {
                 when: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
                 source_timer: "a".to_string(),
             }))),
+            records: Arc::new(Mutex::new(Vec::new())),
+            inactive_since: Arc::new(Mutex::new(None)),
         });
         let started = Arc::new(Mutex::new(Vec::new()));
         let starter = Arc::new(CapturingStarter {
@@ -349,6 +413,117 @@ mod tests {
         for (_name, t) in tasks {
             t.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn should_skip_a_service_that_is_still_running_and_say_so() {
+        struct BusyStarter;
+        #[async_trait::async_trait]
+        impl ServiceStarter for BusyStarter {
+            async fn start(&self, name: &str) -> Result<()> {
+                panic!("the service is still running and must not be started again: {name}")
+            }
+            async fn is_active(&self, _name: &str) -> Option<bool> {
+                Some(true)
+            }
+        }
+
+        let repo = Arc::new(InMemRepo {
+            timers: vec!["busy".to_string()],
+            promise: Arc::new(Mutex::new(Some(ServiceStartPromise {
+                service_name: "busy.service".to_string(),
+                when: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+                source_timer: "busy".to_string(),
+            }))),
+            records: Arc::new(Mutex::new(Vec::new())),
+            inactive_since: Arc::new(Mutex::new(None)),
+        });
+        let scheduler = DefaultTimerScheduler::with_config(
+            Arc::new(SystemTimeProvider::new()),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+        );
+        let tasks = scheduler
+            .activate_and_spawn(repo.clone(), Arc::new(BusyStarter))
+            .await
+            .unwrap();
+
+        let mut record = None;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            record = repo.records.lock().await.first().cloned();
+            if record.is_some() {
+                break;
+            }
+        }
+        for (_, task) in tasks {
+            task.abort();
+        }
+
+        // It used to be recorded as a successful start.
+        let record = record.expect("the firing must be recorded");
+        assert_eq!(record.outcome(), TimerRunOutcome::Skipped);
+        assert!(record.success, "a skipped start is not an error");
+        assert!(record.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn should_keep_the_exit_of_a_run_that_ends_at_once() {
+        // `OnUnitInactiveSec` needs the time the last run ended. A service that
+        // exits at once has recorded it by the time `start` returns: it used to
+        // be cleared afterwards, and the timer never fired again.
+        struct FastExitStarter {
+            repo: Arc<InMemRepo>,
+            started: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl ServiceStarter for FastExitStarter {
+            async fn start(&self, name: &str) -> Result<()> {
+                self.started.lock().await.push(name.to_string());
+                self.repo.set_service_inactive_since(name, Utc::now()).await
+            }
+        }
+
+        let repo = Arc::new(InMemRepo {
+            timers: vec!["t".to_string()],
+            promise: Arc::new(Mutex::new(Some(ServiceStartPromise {
+                service_name: "t.service".to_string(),
+                when: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+                source_timer: "t".to_string(),
+            }))),
+            records: Arc::new(Mutex::new(Vec::new())),
+            inactive_since: Arc::new(Mutex::new(None)),
+        });
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let starter = Arc::new(FastExitStarter {
+            repo: repo.clone(),
+            started: started.clone(),
+        });
+        let scheduler = DefaultTimerScheduler::with_config(
+            Arc::new(SystemTimeProvider::new()),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+        );
+        let tasks = scheduler
+            .activate_and_spawn(repo.clone(), starter)
+            .await
+            .unwrap();
+
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if !started.lock().await.is_empty() {
+                break;
+            }
+        }
+        for (_, task) in tasks {
+            task.abort();
+        }
+
+        assert_eq!(started.lock().await.len(), 1, "the service was started");
+        assert!(
+            repo.inactive_since.lock().await.is_some(),
+            "the end of the run must stay recorded: it is what the next run waits for"
+        );
     }
 
     #[derive(Clone)]

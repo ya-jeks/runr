@@ -16,6 +16,23 @@ async fn when_add_timer_file(
     tester.write_unit(&name, &content);
 }
 
+/// Writes a timer file that is known to be invalid (unparsable or rejected by a
+/// validation rule). The reload reports the broken file as a failure.
+#[when(expr = "I add an invalid timer file {string} with:")]
+async fn when_add_invalid_timer_file(
+    world: &mut SupervisorWorld,
+    name: String,
+    step: &cucumber::gherkin::Step,
+) {
+    let tester = world.get_tester().await;
+    let content = step.docstring().expect("content not found").to_string();
+    tester.write_unit(&name, &content);
+    tester
+        .refresh_units_ignoring_config_errors()
+        .await
+        .expect("Failed to refresh units");
+}
+
 #[when(expr = "I add a pre-prepared timer file {string} with:")]
 async fn when_add_pre_prepared_timer_file(
     world: &mut SupervisorWorld,
@@ -67,6 +84,23 @@ async fn then_timer_status_should_be(world: &mut SupervisorWorld, name: String, 
         timer.state, expected_state,
         "Timer {} status mismatch",
         name
+    );
+}
+
+#[then(expr = "the timer {string} should be loaded")]
+async fn then_timer_should_be_loaded(world: &mut SupervisorWorld, name: String) {
+    let tester = world.get_tester().await;
+    let timers = tester
+        .get_client()
+        .list_timers()
+        .await
+        .expect("Failed to list timers");
+
+    assert!(
+        timers.contains(&name),
+        "Timer {} should be loaded, but the loaded timers are: {:?}",
+        name,
+        timers
     );
 }
 

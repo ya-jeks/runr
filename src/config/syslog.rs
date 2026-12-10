@@ -26,6 +26,8 @@ pub enum SyslogParseError {
     DuplicateSection(String),
     #[error("duplicate appname: {0}")]
     DuplicateAppname(String),
+    #[error("line is not a Key=Value assignment: {0}")]
+    NotAnAssignment(String),
 }
 
 /// Configuration for a routing rule.
@@ -182,6 +184,9 @@ impl SyslogConfig {
                     }
                     continue;
                 }
+                IniLine::NotAnAssignment(line) => {
+                    return Err(SyslogParseError::NotAnAssignment(line.to_string()));
+                }
                 IniLine::KeyValue(k, v) => (k, v),
             };
 
@@ -303,6 +308,16 @@ impl SyslogConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_reject_a_line_without_an_equal_sign() {
+        let input = "[server]\nlisten /dev/log\n";
+        let err = SyslogConfig::parse_from_str(input).unwrap_err();
+        assert!(
+            matches!(err, SyslogParseError::NotAnAssignment(ref line) if line == "listen /dev/log"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn should_parse_minimal_config() {

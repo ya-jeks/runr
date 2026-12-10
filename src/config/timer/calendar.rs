@@ -47,16 +47,20 @@ impl Weekday {
         }
     }
 
+    /// The days from `a` to `b`, inclusive. The range may wrap around the end of
+    /// the week: `Fri..Mon` is Fri, Sat, Sun, Mon.
     fn all_between(a: Weekday, b: Weekday) -> Vec<Weekday> {
         use Weekday::*;
         let order = [Mon, Tue, Wed, Thu, Fri, Sat, Sun];
-        let ia = order.iter().position(|w| *w == a).unwrap();
-        let ib = order.iter().position(|w| *w == b).unwrap();
-        if ia <= ib {
-            order[ia..=ib].to_vec()
-        } else {
-            // wrap-around not required by our inputs; keep simple
-            order[ib..=ia].to_vec()
+        let mut current = order.iter().position(|w| *w == a).unwrap();
+        let last = order.iter().position(|w| *w == b).unwrap();
+        let mut days = Vec::new();
+        loop {
+            days.push(order[current]);
+            if current == last {
+                return days;
+            }
+            current = (current + 1) % order.len();
         }
     }
 }
@@ -105,6 +109,19 @@ pub(crate) fn parse_on_calendar(value: &str) -> Result<CalendarSpec, ()> {
                 weekdays: None,
                 day_range: None,
                 hour: None,
+                minute: Some(0),
+                minute_interval: None,
+                second: 0,
+                second_interval: None,
+                months: None,
+                cron_every_minute: false,
+            });
+        }
+        "daily" => {
+            return Ok(CalendarSpec {
+                weekdays: None,
+                day_range: None,
+                hour: Some(0),
                 minute: Some(0),
                 minute_interval: None,
                 second: 0,
@@ -382,29 +399,36 @@ impl CalendarSpec {
         let limit = from + chrono::Duration::days(366 * 5);
 
         while current <= limit {
-            if self.matches_date_and_weekday(current.date_naive()) {
-                let h_ok = self.hour.is_none_or(|h| h == current.hour());
+            if !self.matches_date_and_weekday(current.date_naive()) {
+                // Not a day of this schedule: go straight to the next day instead
+                // of stepping through this one second by second (a weekly timer
+                // used to walk through six days for every calculation).
+                let next_midnight = current.date_naive().succ_opt()?.and_hms_opt(0, 0, 0)?;
+                current = Utc.from_utc_datetime(&next_midnight);
+                continue;
+            }
 
-                let m = current.minute();
-                let m_ok = if let Some(interval) = self.minute_interval {
-                    let base_m = self.minute.unwrap_or(0);
-                    m >= base_m && (m - base_m).is_multiple_of(interval)
+            let h_ok = self.hour.is_none_or(|h| h == current.hour());
+
+            let m = current.minute();
+            let m_ok = if let Some(interval) = self.minute_interval {
+                let base_m = self.minute.unwrap_or(0);
+                m >= base_m && (m - base_m).is_multiple_of(interval)
+            } else {
+                self.minute.is_none_or(|tm| tm == m)
+            };
+
+            if h_ok && m_ok {
+                let s = current.second();
+                let base_s = self.second;
+                let s_ok = if let Some(interval) = self.second_interval {
+                    s >= base_s && (s - base_s).is_multiple_of(interval)
                 } else {
-                    self.minute.is_none_or(|tm| tm == m)
+                    s == base_s
                 };
 
-                if h_ok && m_ok {
-                    let s = current.second();
-                    let base_s = self.second;
-                    let s_ok = if let Some(interval) = self.second_interval {
-                        s >= base_s && (s - base_s).is_multiple_of(interval)
-                    } else {
-                        s == base_s
-                    };
-
-                    if s_ok {
-                        return Some(current);
-                    }
+                if s_ok {
+                    return Some(current);
                 }
             }
 
@@ -490,5 +514,92 @@ impl CalendarSpec {
             Some(m_list) => m_list.contains(&date.month()),
         };
         wd_matches && day_ok && month_ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn should_parse_documented_keywords() {
+        // Every keyword listed in the README must be accepted.
+        for keyword in [
+            "hourly",
+            "daily",
+            "weekly",
+            "monthly",
+            "yearly",
+            "minutely",
+            "quarterly",
+            "semiannually",
+            "annually",
+        ] {
+            assert!(
+                parse_on_calendar(keyword).is_ok(),
+                "OnCalendar={keyword} must parse"
+            );
+        }
+    }
+
+    #[test]
+    fn daily_should_fire_at_midnight_every_day() {
+        let spec = parse_on_calendar("daily").unwrap();
+        let from = Utc.with_ymd_and_hms(2026, 12, 9, 7, 30, 0).unwrap();
+        let next = spec.next_after(from).unwrap();
+        assert_eq!(next, Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap());
+        let next = spec.next_after(next).unwrap();
+        assert_eq!(next, Utc.with_ymd_and_hms(2026, 12, 11, 0, 0, 0).unwrap());
+    }
+
+    fn weekday_range(selector: &str) -> Vec<Weekday> {
+        parse_on_calendar(&format!("{selector} 12:00"))
+            .unwrap_or_else(|()| panic!("{selector} must parse"))
+            .weekdays
+            .expect("a weekday selector must give weekdays")
+    }
+
+    #[test]
+    fn weekday_range_should_wrap_around_the_end_of_the_week() {
+        // It used to be read as the range in the other direction (Mon..Fri).
+        assert_eq!(
+            weekday_range("Fri..Mon"),
+            vec![Weekday::Fri, Weekday::Sat, Weekday::Sun, Weekday::Mon]
+        );
+        assert_eq!(weekday_range("Sat..Sun"), vec![Weekday::Sat, Weekday::Sun]);
+        assert_eq!(weekday_range("Sun..Mon"), vec![Weekday::Sun, Weekday::Mon]);
+    }
+
+    #[test]
+    fn weekday_range_should_stay_as_it_is_when_it_does_not_wrap() {
+        assert_eq!(
+            weekday_range("Mon..Fri"),
+            vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri
+            ]
+        );
+        assert_eq!(weekday_range("Thu..Thu"), vec![Weekday::Thu]);
+    }
+
+    #[test]
+    fn wrapping_weekday_range_should_only_fire_on_its_days() {
+        // 2026-12-09 is a Wednesday, 2026-12-11 a Friday, 2026-12-14 a Monday.
+        let spec = parse_on_calendar("Fri..Mon 22:30").unwrap();
+        let from = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
+        let mut next = spec.next_after(from).unwrap();
+        assert_eq!(next, Utc.with_ymd_and_hms(2026, 12, 11, 22, 30, 0).unwrap());
+        for expected in [(12, 12), (12, 13), (12, 14), (12, 18)] {
+            next = spec.next_after(next).unwrap();
+            assert_eq!(
+                (next.month(), next.day()),
+                expected,
+                "Fri..Mon must not fire on Tuesday to Thursday"
+            );
+        }
     }
 }

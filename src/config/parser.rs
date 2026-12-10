@@ -12,6 +12,8 @@ pub enum CgroupParseError {
     UnknownKey(&'static str, String),
     #[error("no section defined for key: {0}")]
     NoSectionForKey(String),
+    #[error("line is not a Key=Value assignment: {0}")]
+    NotAnAssignment(String),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -28,6 +30,10 @@ pub enum ServiceParseError {
     UnknownSection(String),
     #[error("unknown key in {0}: {1}")]
     UnknownKey(&'static str, String),
+    #[error("line is not a Key=Value assignment: {0}")]
+    NotAnAssignment(String),
+    #[error("invalid Environment= value: {0}")]
+    InvalidEnvironment(String),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -59,4 +65,6 @@ pub enum TimerParseError {
     OnUnitInactiveSecRequiresOnStartupSec,
     #[error("timer must have at least one of OnCalendar or OnStartupSec")]
     MissingTimerTrigger,
+    #[error("line is not a Key=Value assignment: {0}")]
+    NotAnAssignment(String),
 }

@@ -10,10 +10,61 @@ use std::time::{Duration, Instant};
 /// Process memory metrics parsed from `/proc/<pid>/status`.
 /// - `vm_rss_bytes`: VmRSS - current resident set size (physical memory used)
 /// - `vm_hwm_bytes`: VmHWM - peak resident set size (high water mark)
+/// - `rss_anon_bytes`, `rss_file_bytes`, `rss_shmem_bytes`: what `VmRSS` is made
+///   of (Linux 4.5 and later). All three are 0 where `/proc` does not break
+///   `VmRSS` down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProcMemRss {
     pub vm_rss_bytes: u64,
     pub vm_hwm_bytes: u64,
+    pub rss_anon_bytes: u64,
+    pub rss_file_bytes: u64,
+    pub rss_shmem_bytes: u64,
+}
+
+impl ProcMemRss {
+    /// Whether the parts of `VmRSS` are known for this process.
+    pub fn has_breakdown(&self) -> bool {
+        self.rss_anon_bytes > 0 || self.rss_file_bytes > 0 || self.rss_shmem_bytes > 0
+    }
+}
+
+/// Memory of several processes as one consumer, for a limit on all of them.
+///
+/// Anonymous and file-backed pages are summed. Shared memory is counted once,
+/// as the largest share any of the processes has in it: `VmRSS` of a process
+/// includes all of its shared memory, so the sum over the connections of a
+/// database gave gigabytes for a few hundred megabytes. For a process whose
+/// `VmRSS` is not broken down the whole of it is counted.
+pub fn rss_of_processes<'a>(mems: impl IntoIterator<Item = &'a ProcMemRss>) -> u64 {
+    let mut summed = 0u64;
+    let mut shmem = 0u64;
+    for mem in mems {
+        if mem.has_breakdown() {
+            summed = summed
+                .saturating_add(mem.rss_anon_bytes)
+                .saturating_add(mem.rss_file_bytes);
+            shmem = shmem.max(mem.rss_shmem_bytes);
+        } else {
+            summed = summed.saturating_add(mem.vm_rss_bytes);
+        }
+    }
+    summed.saturating_add(shmem)
+}
+
+/// Resident memory of a process together with all its children, with shared
+/// memory counted once (see [`rss_of_processes`]).
+pub fn proc_tree_rss<P: AsRef<Path>>(pid: i32, proc_root: P) -> u64 {
+    let snapshot = get_snapshot(proc_root);
+    let mut pids = HashSet::new();
+    pids.insert(pid);
+    collect_all_children(pid, &snapshot.children, &mut pids);
+
+    rss_of_processes(
+        pids.iter()
+            .filter_map(|p| snapshot.entries.get(p))
+            .map(|e| &e.mem),
+    )
 }
 
 /// Process CPU time (user+system) parsed from `/proc/<pid>/stat` in clock ticks.
@@ -94,6 +145,9 @@ fn read_proc_entry<P: AsRef<Path>>(pid: i32, proc_root: P) -> Result<ProcEntry> 
             let mut ppid = 0;
             let mut vm_rss_kb = 0;
             let mut vm_hwm_kb = 0;
+            let mut rss_anon_kb = 0;
+            let mut rss_file_kb = 0;
+            let mut rss_shmem_kb = 0;
             for line in content.lines() {
                 if let Some(rest) = line.strip_prefix("PPid:") {
                     ppid = rest.trim().parse::<i32>().unwrap_or(0);
@@ -101,13 +155,23 @@ fn read_proc_entry<P: AsRef<Path>>(pid: i32, proc_root: P) -> Result<ProcEntry> 
                     vm_rss_kb = parse_kb_value(rest).unwrap_or(0);
                 } else if let Some(rest) = line.strip_prefix("VmHWM:") {
                     vm_hwm_kb = parse_kb_value(rest).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("RssAnon:") {
+                    rss_anon_kb = parse_kb_value(rest).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("RssFile:") {
+                    rss_file_kb = parse_kb_value(rest).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("RssShmem:") {
+                    rss_shmem_kb = parse_kb_value(rest).unwrap_or(0);
                 }
             }
+            let kb = |value: u64| value.saturating_mul(1024);
             (
                 ppid,
                 ProcMemRss {
-                    vm_rss_bytes: vm_rss_kb.saturating_mul(1024),
-                    vm_hwm_bytes: vm_hwm_kb.saturating_mul(1024),
+                    vm_rss_bytes: kb(vm_rss_kb),
+                    vm_hwm_bytes: kb(vm_hwm_kb),
+                    rss_anon_bytes: kb(rss_anon_kb),
+                    rss_file_bytes: kb(rss_file_kb),
+                    rss_shmem_bytes: kb(rss_shmem_kb),
                 },
             )
         }
@@ -182,6 +246,7 @@ pub fn proc_status_mem<P: AsRef<Path>>(pid: i32, proc_root: P) -> Result<ProcMem
     Ok(ProcMemRss {
         vm_rss_bytes: total_rss,
         vm_hwm_bytes: total_hwm,
+        ..ProcMemRss::default()
     })
 }
 
@@ -286,6 +351,57 @@ pub fn read_proc_cmdline<P: AsRef<Path>>(pid: i32, proc_root: P) -> Result<Optio
     }
 }
 
+/// Start time of the process `pid`: field 22 of `/proc/<pid>/stat`, in clock
+/// ticks since the system was started. It stays the same for the whole life of
+/// the process and differs for a later process that is given the same PID.
+pub fn read_proc_start_ticks<P: AsRef<Path>>(pid: i32, proc_root: P) -> Option<u64> {
+    let path = proc_root.as_ref().join(pid.to_string()).join("stat");
+    let content = fs::read_to_string(path).ok()?;
+    // Format: pid (comm) state ...; the command name may contain spaces.
+    let after = content.rfind(')').map(|close| &content[close + 1..])?;
+    // The first field after the command name is the state, field 3 of the line.
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// What tells a process apart from a later one that was given the same PID.
+///
+/// The start time is the reliable part: it does not change while the process
+/// lives. The command line is only a fallback for a process whose start time
+/// cannot be read: a daemon may change its command line at any time
+/// (`setproctitle`), and it is empty while the process exits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessMark {
+    start_ticks: Option<u64>,
+    cmdline: Option<String>,
+}
+
+impl ProcessMark {
+    /// Takes the mark of `pid` right now. Whatever can be read is used.
+    pub fn capture<P: AsRef<Path>>(pid: i32, proc_root: P) -> Self {
+        let proc_root = proc_root.as_ref();
+        Self {
+            start_ticks: read_proc_start_ticks(pid, proc_root),
+            cmdline: read_proc_cmdline(pid, proc_root).ok().flatten(),
+        }
+    }
+
+    /// Whether `pid` is still the process this mark was taken from.
+    ///
+    /// `None` when it cannot be told: nothing is known about the process (there
+    /// is no `/proc`), or its start time cannot be read at this moment.
+    pub fn matches<P: AsRef<Path>>(&self, pid: i32, proc_root: P) -> Option<bool> {
+        let proc_root = proc_root.as_ref();
+        if let Some(expected) = self.start_ticks {
+            return Some(read_proc_start_ticks(pid, proc_root)? == expected);
+        }
+        match (&self.cmdline, read_proc_cmdline(pid, proc_root)) {
+            // An empty command line is what a process shows while it exits.
+            (Some(expected), Ok(current)) => Some(current.as_deref() == Some(expected.as_str())),
+            _ => None,
+        }
+    }
+}
+
 /// Read the process state from `/proc/<pid>/stat`.
 /// Returns the state character: R (running), S (sleeping), D (disk sleep),
 /// Z (zombie), T (stopped), etc.
@@ -362,12 +478,189 @@ pub fn find_pids_in_process_group<P: AsRef<Path>>(pgid: i32, proc_root: P) -> Ve
     result
 }
 
+/// Processes that descended from `ancestor` but are no longer members of process
+/// group `pgid` (they or an intermediate parent called `setpgid()`/`setsid()`).
+///
+/// A group signal does not reach such processes, so `KillMode=control-group` has
+/// to signal them explicitly. `ancestor` itself is included when it left the group.
+/// Returns an empty vector when `ancestor` does not exist any more.
+pub fn find_group_escapees<P: AsRef<Path>>(ancestor: i32, pgid: i32, proc_root: P) -> Vec<i32> {
+    struct ProcInfo {
+        ppid: i32,
+        pgrp: i32,
+        zombie: bool,
+    }
+
+    let root = proc_root.as_ref();
+    let mut info: HashMap<i32, ProcInfo> = HashMap::new();
+
+    let Ok(dir) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Ok(pid) = name_str.parse::<i32>() else {
+            continue;
+        };
+        let stat_path = root.join(&*name_str).join("stat");
+        let Ok(content) = fs::read_to_string(&stat_path) else {
+            continue;
+        };
+        // Format: pid (comm) state ppid pgrp ...
+        let Some(close_paren) = content.rfind(')') else {
+            continue;
+        };
+        let mut fields = content[close_paren + 1..].split_whitespace();
+        let state = fields.next();
+        let ppid = fields.next().and_then(|s| s.parse::<i32>().ok());
+        let pgrp = fields.next().and_then(|s| s.parse::<i32>().ok());
+        if let (Some(state), Some(ppid), Some(pgrp)) = (state, ppid, pgrp) {
+            // Zombies are kept for the parent chain but are never signalled.
+            info.insert(
+                pid,
+                ProcInfo {
+                    ppid,
+                    pgrp,
+                    zombie: state == "Z",
+                },
+            );
+        }
+    }
+
+    let Some(origin) = info.get(&ancestor) else {
+        return Vec::new();
+    };
+    if origin.zombie {
+        return Vec::new();
+    }
+
+    let mut escapees = Vec::new();
+    if origin.pgrp != pgid {
+        escapees.push(ancestor);
+    }
+
+    let me = std::process::id() as i32;
+    for (&pid, proc) in &info {
+        if pid == ancestor || pid == me || proc.zombie {
+            continue;
+        }
+        // Walk up the parent chain, bounded by the number of processes.
+        let mut parent = proc.ppid;
+        let mut is_descendant = false;
+        for _ in 0..info.len() {
+            if parent == ancestor {
+                is_descendant = true;
+                break;
+            }
+            if parent <= 1 {
+                break;
+            }
+            match info.get(&parent) {
+                Some(p) => parent = p.ppid,
+                None => break,
+            }
+        }
+        if is_descendant && proc.pgrp != pgid {
+            escapees.push(pid);
+        }
+    }
+
+    escapees.sort_unstable();
+    escapees
+}
+
+/// Sends `sig` to the descendants of `leader_pid` that left process group `pgid`
+/// (see [`find_group_escapees`]) and returns their PIDs.
+///
+/// A group signal does not reach them, so without this a daemon that moved itself
+/// or its children to another session would survive `KillMode=control-group`.
+/// No-op outside Linux (no `/proc`).
+#[cfg(target_os = "linux")]
+pub fn signal_group_escapees<P: AsRef<Path>>(
+    leader_pid: i32,
+    pgid: i32,
+    sig: i32,
+    proc_root: P,
+) -> Vec<i32> {
+    let escapees = find_group_escapees(leader_pid, pgid, proc_root);
+    for pid in &escapees {
+        // SAFETY: kill(2) is async-signal-safe and only delivers a signal.
+        unsafe {
+            libc::kill(*pid, sig);
+        }
+    }
+    escapees
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn signal_group_escapees<P: AsRef<Path>>(
+    _leader_pid: i32,
+    _pgid: i32,
+    _sig: i32,
+    _proc_root: P,
+) -> Vec<i32> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Builds a fake /proc with `pid (comm) S ppid pgrp` lines.
+    fn fake_proc(entries: &[(i32, char, i32, i32)]) -> TempDir {
+        let dir = tempdir().unwrap();
+        for (pid, state, ppid, pgrp) in entries {
+            let d = dir.path().join(pid.to_string());
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(
+                d.join("stat"),
+                format!(
+                    "{} (proc) {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                    pid, state, ppid, pgrp
+                ),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn should_find_descendants_that_left_the_group() {
+        // 100 (main, in group 100) -> 101 (in group) -> 102 (own group 102, escaped)
+        let dir = fake_proc(&[
+            (100, 'S', 1, 100),
+            (101, 'S', 100, 100),
+            (102, 'S', 101, 102),
+            (200, 'S', 1, 200), // unrelated
+        ]);
+        assert_eq!(find_group_escapees(100, 100, dir.path()), vec![102]);
+    }
+
+    #[test]
+    fn should_include_main_process_when_it_left_its_group() {
+        let dir = fake_proc(&[(100, 'S', 1, 300), (101, 'S', 100, 300)]);
+        assert_eq!(find_group_escapees(100, 100, dir.path()), vec![100, 101]);
+    }
+
+    #[test]
+    fn should_return_empty_when_ancestor_is_gone_or_zombie() {
+        let dir = fake_proc(&[(101, 'S', 1, 300)]);
+        assert!(find_group_escapees(100, 100, dir.path()).is_empty());
+
+        let dir = fake_proc(&[(100, 'Z', 1, 100), (101, 'S', 100, 300)]);
+        assert!(find_group_escapees(100, 100, dir.path()).is_empty());
+    }
+
+    #[test]
+    fn should_not_signal_zombies() {
+        let dir = fake_proc(&[(100, 'S', 1, 100), (101, 'Z', 100, 300)]);
+        assert!(find_group_escapees(100, 100, dir.path()).is_empty());
+    }
     use std::sync::Mutex;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -397,6 +690,50 @@ mod tests {
         assert_eq!(m.vm_rss_bytes, (100 + 50) * 1024);
         // VmHWM is summed across parent and children
         assert_eq!(m.vm_hwm_bytes, (2048 + 1024) * 1024);
+    }
+
+    fn write_status(dir: &Path, pid: i32, status: &str) {
+        let d = dir.join(pid.to_string());
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("status"), status).unwrap();
+    }
+
+    #[test]
+    fn should_count_shared_memory_of_a_process_tree_once() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_snapshot();
+        let dir = tempdir().unwrap();
+        // A server and its two workers, all mapping the same 1000 kB of shared
+        // memory.
+        write_status(
+            dir.path(),
+            100,
+            "PPid:\t0\nVmRSS:\t100 kB\nRssAnon:\t50 kB\nRssFile:\t50 kB\nRssShmem:\t0 kB\n",
+        );
+        for pid in [101, 102] {
+            write_status(
+                dir.path(),
+                pid,
+                "PPid:\t100\nVmRSS:\t1100 kB\nRssAnon:\t100 kB\nRssFile:\t0 kB\nRssShmem:\t1000 kB\n",
+            );
+        }
+
+        // (50 + 100 + 100) anonymous + 50 file + 1000 shared memory, not 2300:
+        // the sum of `VmRSS` made a service without its own cgroup look bigger
+        // than it is.
+        assert_eq!(proc_tree_rss(100, dir.path()), 1300 * 1024);
+    }
+
+    #[test]
+    fn should_count_the_whole_vm_rss_without_a_breakdown() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_snapshot();
+        let dir = tempdir().unwrap();
+        write_status(dir.path(), 100, "PPid:\t0\nVmRSS:\t100 kB\n");
+        write_status(dir.path(), 101, "PPid:\t100\nVmRSS:\t50 kB\n");
+
+        assert_eq!(proc_tree_rss(100, dir.path()), 150 * 1024);
+        assert_eq!(proc_tree_rss(999, dir.path()), 0);
     }
 
     #[test]
@@ -517,6 +854,92 @@ mod tests {
 
         let result = read_proc_cmdline(123, dir.path()).unwrap();
         assert!(result.is_none());
+    }
+
+    /// Writes a `/proc/<pid>/stat` whose last field is the start time
+    /// (field 22 of the line, field 20 after the command name).
+    fn write_stat(dir: &Path, pid: i32, starttime: u64) {
+        let d = dir.join(pid.to_string());
+        std::fs::create_dir(&d).unwrap();
+        let fields: Vec<String> = (0..19).map(|i| i.to_string()).collect();
+        std::fs::write(
+            d.join("stat"),
+            format!("{pid} (my proc) {} {starttime} 0\n", fields.join(" ")),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn should_read_the_start_time_of_a_process() {
+        let dir = tempdir().unwrap();
+        write_stat(dir.path(), 123, 12345);
+        assert_eq!(read_proc_start_ticks(123, dir.path()), Some(12345));
+        // No such process, or a line that is too short.
+        assert_eq!(read_proc_start_ticks(999, dir.path()), None);
+        std::fs::write(dir.path().join("123").join("stat"), "123 (short) S 1\n").unwrap();
+        assert_eq!(read_proc_start_ticks(123, dir.path()), None);
+    }
+
+    #[test]
+    fn process_mark_should_tell_a_reused_pid_from_the_same_process() {
+        let dir = tempdir().unwrap();
+        write_stat(dir.path(), 123, 100);
+        let mark = ProcessMark::capture(123, dir.path());
+        assert_eq!(mark.matches(123, dir.path()), Some(true));
+
+        // The process exited and another one got its PID.
+        std::fs::remove_dir_all(dir.path().join("123")).unwrap();
+        write_stat(dir.path(), 123, 200);
+        assert_eq!(mark.matches(123, dir.path()), Some(false));
+
+        // Nothing can be read right now: no claim either way.
+        std::fs::remove_dir_all(dir.path().join("123")).unwrap();
+        assert_eq!(mark.matches(123, dir.path()), None);
+    }
+
+    #[test]
+    fn process_mark_should_not_be_fooled_by_a_changed_command_line() {
+        // A daemon that calls setproctitle() is still the same process.
+        let dir = tempdir().unwrap();
+        write_stat(dir.path(), 123, 100);
+        std::fs::write(
+            dir.path().join("123").join("cmdline"),
+            b"/usr/sbin/mydaemon\0",
+        )
+        .unwrap();
+        let mark = ProcessMark::capture(123, dir.path());
+
+        std::fs::write(
+            dir.path().join("123").join("cmdline"),
+            b"mydaemon: worker\0",
+        )
+        .unwrap();
+        assert_eq!(mark.matches(123, dir.path()), Some(true));
+    }
+
+    #[test]
+    fn process_mark_should_fall_back_to_the_command_line() {
+        let dir = tempdir().unwrap();
+        let pid_dir = dir.path().join("123");
+        std::fs::create_dir(&pid_dir).unwrap();
+        std::fs::write(pid_dir.join("cmdline"), b"/usr/sbin/mydaemon\0").unwrap();
+        let mark = ProcessMark::capture(123, dir.path());
+
+        assert_eq!(mark.matches(123, dir.path()), Some(true));
+        std::fs::write(pid_dir.join("cmdline"), b"/bin/sleep\x00100\x00").unwrap();
+        assert_eq!(mark.matches(123, dir.path()), Some(false));
+        // Empty: what a process shows while it exits.
+        std::fs::write(pid_dir.join("cmdline"), b"").unwrap();
+        assert_eq!(mark.matches(123, dir.path()), Some(false));
+    }
+
+    #[test]
+    fn process_mark_should_tell_nothing_without_proc() {
+        // There is no `/proc` on macOS: nothing is known about the process.
+        let dir = tempdir().unwrap();
+        let mark = ProcessMark::capture(123, dir.path());
+        assert_eq!(mark, ProcessMark::default());
+        assert_eq!(mark.matches(123, dir.path()), None);
     }
 
     #[test]

@@ -1,26 +1,26 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, interval};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::cgroup::apply::{RealFsOps, apply_cgroup_v2_from_config};
 use crate::common::env::get_proc_root;
-use crate::common::proc::proc_status_mem;
-use crate::config::service::{RestartPolicy, Service};
+use crate::common::proc::proc_tree_rss;
+use crate::config::service::{RestartPolicy, Service, ServiceType};
 use crate::config::timer::Timer;
 use crate::orchestration::actors::create_service_actor;
 use crate::orchestration::core::TimerScheduler;
 use crate::orchestration::core::service_starter::{DynamicSupervisorStarter, ServiceStarter};
 use crate::orchestration::core::supervisor::{SimpleSupervisor, Supervisor};
-use crate::orchestration::domain::{ServiceCommand, ServiceEvent, ServiceState};
+use crate::orchestration::domain::{HALT_EXIT_CODE, ServiceEvent, ServiceState, ShutdownSignal};
 use crate::orchestration::process::runner::ProcessRunner;
 use crate::orchestration::process::runner_unix::RealProcessRunner;
-use crate::repository::UnitRepository;
+use crate::repository::{UnitLoadError, UnitRepository};
 
 /// Result of synchronization operation for metrics/logs
 #[derive(Debug, Clone, Default)]
@@ -33,6 +33,12 @@ pub struct SyncSummary {
     pub timers_changed: usize,
     pub cgroups_applied: usize,
     pub cgroups_failed: usize,
+    /// Unit files that could not be loaded. A unit that was loaded before keeps
+    /// its last valid configuration.
+    pub load_errors: Vec<UnitLoadError>,
+    /// Changes that could not be applied to running services. They are retried
+    /// on the next reload.
+    pub apply_errors: Vec<String>,
 }
 
 /// Service diff internal structure
@@ -63,7 +69,7 @@ fn compute_diff(
     }
 
     // added
-    for (name, _svc) in new_repo_state.iter() {
+    for name in new_repo_state.keys() {
         if !old_cache.contains_key(name) {
             added.push(name.clone());
         }
@@ -85,6 +91,12 @@ pub struct UnitManager {
     active_timers: Mutex<BTreeMap<String, JoinHandle<()>>>,
     /// Cache of timer configurations for diff calculation
     cached_timers: RwLock<BTreeMap<String, Timer>>,
+    /// Serializes `sync()`: two concurrent reloads would otherwise compute their
+    /// diffs against the same cache and both apply the same changes.
+    sync_lock: Mutex<()>,
+    /// Raised by `Restart=halt`. The manager never exits the process itself:
+    /// `main` performs the regular graceful shutdown and then exits with `HALT_EXIT_CODE`.
+    shutdown: ShutdownSignal,
 }
 
 impl UnitManager {
@@ -100,6 +112,8 @@ impl UnitManager {
             cached_services: Arc::new(RwLock::new(BTreeMap::new())),
             active_timers: Mutex::new(BTreeMap::new()),
             cached_timers: RwLock::new(BTreeMap::new()),
+            sync_lock: Mutex::new(()),
+            shutdown: ShutdownSignal::default(),
         }
     }
 
@@ -117,6 +131,8 @@ impl UnitManager {
             cached_services: Arc::new(RwLock::new(BTreeMap::new())),
             active_timers: Mutex::new(BTreeMap::new()),
             cached_timers: RwLock::new(BTreeMap::new()),
+            sync_lock: Mutex::new(()),
+            shutdown: ShutdownSignal::default(),
         }
     }
 
@@ -126,16 +142,18 @@ impl UnitManager {
         repo: Arc<dyn UnitRepository>,
         scheduler: Arc<dyn TimerScheduler>,
     ) -> Result<Self> {
-        // Global cgroups before start
+        // Global cgroups before start. A cgroup that cannot be applied (missing
+        // controller, read-only cgroupfs, ...) must not keep the supervisor from
+        // starting the services: run without the limit and report it loudly.
         let cgroups = repo.list_cgroups().await?;
         for (name, cfg) in cgroups {
-            let fs = RealFsOps;
-            apply_cgroup_v2_from_config(None, &cfg, &fs).with_context(|| {
-                format!(
-                    "failed to apply cgroup '{}': invalid config or environment",
-                    name
-                )
-            })?;
+            if let Err(e) = apply_cgroup_v2_from_config(None, &cfg, &RealFsOps) {
+                error!(
+                    cgroup = %name,
+                    error = %format!("{e:#}"),
+                    "failed to apply cgroup at startup; continuing without it"
+                );
+            }
         }
 
         let simple = SimpleSupervisor::new();
@@ -203,9 +221,6 @@ impl UnitManager {
         // Spawn background task for RSS monitoring
         mgr.spawn_rss_monitor();
 
-        // Spawn background task to retry Failed services periodically
-        mgr.spawn_failed_retry_monitor();
-
         // Spawn background task to reap zombie processes periodically
         mgr.spawn_zombie_reaper();
 
@@ -219,9 +234,64 @@ impl UnitManager {
         Ok(mgr)
     }
 
+    /// Starts the timer now, whether it is scheduled at the moment or not.
+    ///
+    /// A timer with `Autostart=no` has no task until it is started: setting its
+    /// state to `Started` alone, which is all `runr start` used to do, did not
+    /// make it fire.
+    pub async fn start_timer(&self, name: &str) -> Result<()> {
+        if self.repo.get_timer(name).await?.is_none() {
+            return Err(anyhow::anyhow!("timer not found: {name}"));
+        }
+        self.repo.start_timer(name).await?;
+        // The lock is held from the check to the insert: a reload that replaces
+        // the task at the same time waits for it, so a timer never has two tasks.
+        let mut active = self.active_timers.lock().await;
+        if !active.contains_key(name) {
+            let starter: Arc<dyn ServiceStarter> =
+                Arc::new(DynamicSupervisorStarter::new(self.supervisor.clone()));
+            let handle = self
+                .scheduler
+                .spawn_timer(name, self.repo.clone(), starter)
+                .await?;
+            active.insert(name.to_string(), handle);
+        }
+        Ok(())
+    }
+
+    /// Stops the task of the timer, if it has one.
+    async fn abort_timer_task(&self, name: &str) {
+        if let Some(old) = self.active_timers.lock().await.remove(name) {
+            old.abort();
+        }
+    }
+
+    /// Gives the timer a new task in place of its old one. The lock is held from
+    /// removing the old task to inserting the new one, so that a concurrent
+    /// `start_timer` cannot add a second task for the same timer.
+    async fn respawn_timer_task(
+        &self,
+        name: &str,
+        starter: &Arc<dyn ServiceStarter>,
+    ) -> Result<()> {
+        let mut active = self.active_timers.lock().await;
+        if let Some(old) = active.remove(name) {
+            old.abort();
+        }
+        let handle = self
+            .scheduler
+            .spawn_timer(name, self.repo.clone(), starter.clone())
+            .await?;
+        active.insert(name.to_string(), handle);
+        Ok(())
+    }
+
     /// High-level sync: refresh repository, compute diff, and apply changes.
     pub async fn sync(&self) -> Result<SyncSummary> {
+        let _sync = self.sync_lock.lock().await;
+
         self.repo.refresh().await?;
+        let load_errors = self.repo.load_errors().await?;
 
         // Collect new state
         let mut new_state: BTreeMap<String, Service> = BTreeMap::new();
@@ -239,28 +309,41 @@ impl UnitManager {
         let mut added_n = 0usize;
         let mut removed_n = 0usize;
         let mut changed_n = 0usize;
+        let mut apply_errors: Vec<String> = Vec::new();
+        // Only changes that were applied go into the cache: whatever failed stays
+        // different from the cache and is retried by the next reload.
+        let mut applied_removed: Vec<&String> = Vec::new();
+        let mut applied_added: Vec<&String> = Vec::new();
+        let mut applied_changed: Vec<&String> = Vec::new();
 
         // Removals
         for name in &diff.removed {
-            warn!(service=%name, "removing service");
-            if let Err(e) = self.apply_service_removal(name).await {
-                error!(service=%name, error=%e, "failed to remove service");
-            } else {
-                removed_n += 1;
+            info!(service=%name, "removing service");
+            match self.apply_service_removal(name).await {
+                Ok(()) => {
+                    removed_n += 1;
+                    applied_removed.push(name);
+                }
+                Err(e) => {
+                    error!(service=%name, error=%e, "failed to remove service");
+                    apply_errors.push(format!("remove {name}: {e:#}"));
+                }
             }
         }
 
         // Additions
         for name in &diff.added {
-            warn!(service=%name, "adding new service");
+            info!(service=%name, "adding new service");
             if let Some(cfg) = new_state.get(name) {
                 if let Err(e) = self.apply_service_addition(name, cfg).await {
                     error!(service=%name, error=%e, "failed to add service");
+                    apply_errors.push(format!("add {name}: {e:#}"));
                 } else {
                     added_n += 1;
+                    applied_added.push(name);
                     // Auto-start if requested
                     if cfg.service.autostart.unwrap_or(true) {
-                        warn!(service=%name, "autostarting new service");
+                        info!(service=%name, "autostarting new service");
                         if let Err(e) = self.supervisor.start(name).await {
                             error!(service=%name, error=%e, "failed to autostart new service");
                         }
@@ -271,7 +354,7 @@ impl UnitManager {
 
         // Updates
         for name in &diff.changed {
-            warn!(service=%name, "updating service configuration");
+            info!(service=%name, "updating service configuration");
             if let Some(new_cfg) = new_state.get(name) {
                 let old_cfg = old_cache.get(name);
                 let type_changed = old_cfg
@@ -283,12 +366,14 @@ impl UnitManager {
                     .await
                 {
                     error!(service=%name, error=%e, "failed to update service");
+                    apply_errors.push(format!("update {name}: {e:#}"));
                 } else {
                     changed_n += 1;
+                    applied_changed.push(name);
                     // Only auto-start if Type changed (service was stopped + re-registered).
                     // Hot-reloaded services keep their current state.
                     if type_changed && new_cfg.service.autostart.unwrap_or(true) {
-                        warn!(service=%name, "autostarting updated service (type changed)");
+                        info!(service=%name, "autostarting updated service (type changed)");
                         if let Err(e) = self.supervisor.start(name).await {
                             error!(service=%name, error=%e, "failed to autostart updated service");
                         }
@@ -297,20 +382,53 @@ impl UnitManager {
             }
         }
 
-        // Update cache
+        // Update cache with what was applied
         {
             let mut w = self.cached_services.write().await;
-            for name in &diff.removed {
+            for name in applied_removed {
                 w.remove(name);
             }
-            for name in diff.added.iter().chain(diff.changed.iter()) {
+            for name in applied_added
+                .iter()
+                .copied()
+                .chain(applied_changed.iter().copied())
+            {
                 if let Some(cfg) = new_state.get(name) {
                     w.insert(name.clone(), cfg.clone());
                 }
             }
         }
 
-        warn!(
+        // README: "Services in Failed state with Restart=always or on-failure get
+        // restarted automatically on reload." Services whose unit changed are
+        // handled by their actor (UpdateConfig); oneshots are never restarted
+        // automatically.
+        for status in self.supervisor.list_statuses()? {
+            if status.state != ServiceState::Failed
+                || diff.changed.iter().any(|n| n == &status.name)
+                || diff.added.iter().any(|n| n == &status.name)
+            {
+                continue;
+            }
+            let is_oneshot = new_state
+                .get(&status.name)
+                .map(|svc| matches!(svc.service.r#type, ServiceType::Oneshot))
+                .unwrap_or(false);
+            if is_oneshot
+                || !matches!(
+                    status.restart_policy,
+                    RestartPolicy::Always | RestartPolicy::OnFailure
+                )
+            {
+                continue;
+            }
+            info!(service = %status.name, "restarting Failed service on reload");
+            if let Err(e) = self.supervisor.start(&status.name).await {
+                error!(service = %status.name, error = %e, "failed to restart Failed service on reload");
+            }
+        }
+
+        info!(
             added = added_n,
             removed = removed_n,
             changed = changed_n,
@@ -339,7 +457,7 @@ impl UnitManager {
                 None => timers_removed.push(name.clone()),
             }
         }
-        for (name, _) in timers_state.iter() {
+        for name in timers_state.keys() {
             if !timers_old.contains_key(name) {
                 timers_added.push(name.clone());
             }
@@ -358,7 +476,7 @@ impl UnitManager {
         {
             let mut active = self.active_timers.lock().await;
             for name in &timers_removed {
-                warn!(timer=%name, "removing timer");
+                info!(timer=%name, "removing timer");
                 if let Some(h) = active.remove(name) {
                     h.abort();
                     timers_removed_n += 1;
@@ -368,16 +486,14 @@ impl UnitManager {
         }
         // changed: abort old and spawn new (only if autostart is enabled)
         for name in &timers_changed {
-            warn!(timer=%name, "updating timer configuration");
+            info!(timer=%name, "updating timer configuration");
             if let Some(cfg) = timers_state.get(name) {
                 // stop old
-                if let Some(old) = { self.active_timers.lock().await.remove(name) } {
-                    old.abort();
-                }
+                self.abort_timer_task(name).await;
                 // Check if timer has autostart enabled (same logic as for added timers)
                 let should_autostart = cfg.timer.autostart.unwrap_or(true);
                 if !should_autostart {
-                    warn!(timer=%name, "updating timer (autostart=off, not starting)");
+                    info!(timer=%name, "updating timer (autostart=off, not starting)");
                     let _ = self.repo.stop_timer(name).await;
                     timers_changed_n += 1;
                     continue;
@@ -386,11 +502,7 @@ impl UnitManager {
                 let _ = self.repo.set_timer_startup_fired(name, false).await;
                 // start new
                 let _ = self.repo.start_timer(name).await; // ensure it is in Started state
-                let handle = self
-                    .scheduler
-                    .spawn_timer(name, self.repo.clone(), starter.clone())
-                    .await?;
-                self.active_timers.lock().await.insert(name.clone(), handle);
+                self.respawn_timer_task(name, &starter).await?;
                 timers_changed_n += 1;
             }
         }
@@ -402,17 +514,13 @@ impl UnitManager {
                 None => continue,
             };
             if !should_autostart {
-                warn!(timer=%name, "adding new timer (autostart=off, not starting)");
+                info!(timer=%name, "adding new timer (autostart=off, not starting)");
                 timers_added_n += 1;
                 continue;
             }
-            warn!(timer=%name, "adding new timer");
+            info!(timer=%name, "adding new timer");
             let _ = self.repo.start_timer(name).await; // ensure it is in Started state
-            let handle = self
-                .scheduler
-                .spawn_timer(name, self.repo.clone(), starter.clone())
-                .await?;
-            self.active_timers.lock().await.insert(name.clone(), handle);
+            self.respawn_timer_task(name, &starter).await?;
             timers_added_n += 1;
         }
 
@@ -441,6 +549,8 @@ impl UnitManager {
             timers_changed: timers_changed_n,
             cgroups_applied: applied,
             cgroups_failed: failed,
+            load_errors,
+            apply_errors,
         })
     }
 
@@ -449,7 +559,7 @@ impl UnitManager {
         let mut failed = 0usize;
         let now = Utc::now();
         for (name, cfg) in self.repo.list_cgroups().await? {
-            warn!(name=%name, "applying cgroup unit");
+            info!(name=%name, "applying cgroup unit");
             let fs = RealFsOps;
             match apply_cgroup_v2_from_config(None, &cfg, &fs) {
                 Ok(_p) => {
@@ -475,11 +585,29 @@ impl UnitManager {
     }
 
     async fn apply_service_removal(&self, name: &str) -> Result<()> {
-        // 1. Send shutdown command to the actor
-        let _ = self.supervisor.stop(name).await;
-        // 2. Immediately unregister from supervisor to avoid further status polls
+        // How long the service may need to stop: ExecStop plus waiting for the
+        // process, like the shutdown budget of the supervisor.
+        let stop_timeout = self
+            .cached_services
+            .read()
+            .await
+            .get(name)
+            .and_then(|svc| svc.service.timeout_stop)
+            .unwrap_or(Duration::from_secs(90));
+        let budget = stop_timeout
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(15));
+
+        // 1. Queue the regular stop (ExecStop, signals, timeouts)
+        if let Err(e) = self.supervisor.stop(name).await {
+            // The actor is already gone (for example after a panic): nothing to stop.
+            debug!(service=%name, error=%e, "service could not be stopped before removal");
+        }
+        // 2. Take it out of the supervisor; the actor is asked to finish
         self.supervisor.unregister_actor(name)?;
-        Ok(())
+        // 3. Wait for the actor: a unit that is added again must not meet the old
+        //    process of the same service still shutting down.
+        self.supervisor.wait_actor_finished(name, budget).await
     }
 
     async fn apply_service_update(
@@ -500,7 +628,13 @@ impl UnitManager {
         }
     }
 
-    /// Periodic RSS memory monitoring
+    /// Once a second: `SIGKILL` to every running service whose resident memory
+    /// is above its `MaxMemoryRSS` right now.
+    ///
+    /// The memory is the current one of the service and all its children, with
+    /// shared memory counted once. It used to be the sum of the peak values
+    /// (`VmHWM`): a service that had been over the limit once was killed on the
+    /// next check whatever it used by then.
     fn spawn_rss_monitor(&self) {
         let supervisor = self.supervisor.clone();
         let cached_services = self.cached_services.clone();
@@ -538,28 +672,33 @@ impl UnitManager {
                     };
 
                     if let Some(max_rss) = limit {
-                        match proc_status_mem(pid, &proc_root) {
-                            Ok(mem) => {
-                                let hwm = mem.vm_hwm_bytes;
-                                if hwm > max_rss {
-                                    warn!(
-                                        service = %status.name,
-                                        pid = pid,
-                                        hwm = hwm,
-                                        limit = max_rss,
-                                        "Service exceeds MaxMemoryRSS (VmHWM) - killing"
-                                    );
-
-                                    if let Err(e) = nix::sys::signal::kill(
-                                        nix::unistd::Pid::from_raw(pid),
-                                        nix::sys::signal::Signal::SIGKILL,
-                                    ) {
-                                        error!(service=%status.name, pid=pid, error=%e, "Failed to send SIGKILL to service exceeding MaxMemoryRSS");
-                                    }
-                                }
-                            }
+                        // Reading /proc is blocking file I/O: keep it off the
+                        // threads of the runtime.
+                        let root = proc_root.clone();
+                        let used =
+                            tokio::task::spawn_blocking(move || proc_tree_rss(pid, &root)).await;
+                        let used = match used {
+                            Ok(used) => used,
                             Err(e) => {
-                                error!(service=%status.name, pid=pid, error=%e, "Failed to read proc status for RSS monitor");
+                                error!(service=%status.name, pid=pid, error=%e, "RSS monitor could not read the memory of the service");
+                                continue;
+                            }
+                        };
+
+                        if used > max_rss {
+                            warn!(
+                                service = %status.name,
+                                pid = pid,
+                                rss = used,
+                                limit = max_rss,
+                                "service exceeds MaxMemoryRSS, killing it (SIGKILL)"
+                            );
+
+                            if let Err(e) = nix::sys::signal::kill(
+                                nix::unistd::Pid::from_raw(pid),
+                                nix::sys::signal::Signal::SIGKILL,
+                            ) {
+                                error!(service=%status.name, pid=pid, error=%e, "Failed to send SIGKILL to service exceeding MaxMemoryRSS");
                             }
                         }
                     }
@@ -572,6 +711,7 @@ impl UnitManager {
     /// and triggers system shutdown when such an event is received
     fn spawn_halt_monitor(&self) {
         let supervisor = self.supervisor.clone();
+        let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
             // Subscribe to events
             let mut events_rx = match supervisor.subscribe_events() {
@@ -593,23 +733,16 @@ impl UnitManager {
                             "Service with Restart=halt crashed - initiating emergency shutdown"
                         );
 
-                        // Get all service handles and send SIGKILL to them
-                        let handles = supervisor.services();
-
-                        warn!(count=%handles.len(), "Sending SIGKILL to all running services");
-
-                        // Try to kill all services (best effort)
-                        for handle in handles {
-                            // We can't directly access PIDs here, but stop will send signals
-                            let _ = handle.send(ServiceCommand::Stop).await;
-                        }
-
-                        // Give services a brief moment to die
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-
-                        // Exit with code 9
-                        warn!("Exiting runr with code 9 due to halt policy");
-                        std::process::exit(9);
+                        // Do not exit the process here. `main` owns the shutdown:
+                        // it stops every other service with its own TimeoutStopSec
+                        // (a database may need minutes to flush) and then exits
+                        // with the halt code.
+                        error!(
+                            exit_code = HALT_EXIT_CODE,
+                            "Restart=halt: requesting supervisor shutdown"
+                        );
+                        shutdown.request(HALT_EXIT_CODE);
+                        return;
                     }
                     Ok(_) => {
                         // Ignore other events
@@ -627,40 +760,9 @@ impl UnitManager {
         });
     }
 
-    /// Periodic retry monitor for Failed services.
-    /// Attempts to restart services in Failed state every 2 seconds.
-    fn spawn_failed_retry_monitor(&self) {
-        let supervisor = self.supervisor.clone();
-
-        tokio::spawn(async move {
-            let mut interval = interval(Duration::from_secs(2));
-            loop {
-                interval.tick().await;
-
-                let statuses = match supervisor.list_statuses() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        error!(error=%e, "Failed retry monitor failed to list statuses");
-                        continue;
-                    }
-                };
-
-                for status in statuses {
-                    if status.state != ServiceState::Failed {
-                        continue;
-                    }
-
-                    if status.restart_policy == RestartPolicy::No {
-                        continue;
-                    }
-
-                    info!(service=%status.name, "Attempting to restart Failed service");
-                    if let Err(e) = supervisor.start(&status.name).await {
-                        warn!(service=%status.name, error=%e, "Failed to restart service");
-                    }
-                }
-            }
-        });
+    /// Signal raised on `Restart=halt`; `main` subscribes to it to shut down.
+    pub fn shutdown_signal(&self) -> &ShutdownSignal {
+        &self.shutdown
     }
 
     // Public access for HTTP layer (for now):
@@ -738,5 +840,84 @@ impl UnitManager {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::timer::Timer;
+    use crate::orchestration::core::scheduler::DefaultTimerScheduler;
+    use crate::orchestration::time::SystemTimeProvider;
+    use crate::repository::in_memory::InMemoryUnitRepository;
+    use crate::repository::{TimerRuntimeState, UnitSnapshot};
+
+    fn manager_with_timer(autostart: &str) -> (Arc<UnitManager>, Arc<InMemoryUnitRepository>) {
+        let mut snapshot = UnitSnapshot::default();
+        snapshot.timers.insert(
+            "t".to_string(),
+            Timer::parse_from_str(&format!(
+                "[Timer]\nOnCalendar=daily\nAutostart={autostart}\n"
+            ))
+            .expect("a valid timer"),
+        );
+        snapshot
+            .timer_target
+            .insert("t".to_string(), "t.service".to_string());
+        snapshot
+            .timer_state
+            .insert("t".to_string(), TimerRuntimeState::Stopped);
+        let repo = Arc::new(InMemoryUnitRepository::new(snapshot));
+        let scheduler = Arc::new(DefaultTimerScheduler::with_config(
+            Arc::new(SystemTimeProvider::new()),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+        ));
+        (
+            Arc::new(UnitManager::new(
+                repo.clone(),
+                Box::new(SimpleSupervisor::new()),
+                scheduler,
+            )),
+            repo,
+        )
+    }
+
+    #[tokio::test]
+    async fn start_timer_should_give_a_timer_without_a_task_one() {
+        let (manager, repo) = manager_with_timer("no");
+
+        manager.start_timer("t").await.unwrap();
+
+        let mut active = manager.active_timers.lock().await;
+        assert_eq!(active.len(), 1, "the timer must be scheduled now");
+        active.remove("t").expect("the task").abort();
+        drop(active);
+        assert_eq!(
+            repo.timer_state("t").await.unwrap(),
+            Some(TimerRuntimeState::Started)
+        );
+    }
+
+    #[tokio::test]
+    async fn start_timer_should_not_add_a_second_task() {
+        let (manager, _) = manager_with_timer("yes");
+
+        manager.start_timer("t").await.unwrap();
+        manager.start_timer("t").await.unwrap();
+
+        let mut active = manager.active_timers.lock().await;
+        assert_eq!(active.len(), 1, "two tasks would fire the timer twice");
+        active.remove("t").expect("the task").abort();
+    }
+
+    #[tokio::test]
+    async fn start_timer_should_name_an_unknown_timer() {
+        let (manager, _) = manager_with_timer("no");
+
+        let err = manager.start_timer("no-such-timer").await.unwrap_err();
+
+        assert!(err.to_string().contains("timer not found"), "{err}");
+        assert!(manager.active_timers.lock().await.is_empty());
     }
 }

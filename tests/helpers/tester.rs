@@ -27,6 +27,14 @@ pub trait SupervisorTester: Send + Sync + Debug {
     /// Обновить список юнитов после изменений
     async fn refresh_units(&self) -> Result<()>;
 
+    /// Обновить список юнитов, не считая ошибкой невалидные unit-файлы:
+    /// `daemon-reload` сообщает об отказе такого файла через ошибку действия.
+    async fn refresh_units_ignoring_config_errors(&self) -> Result<()> {
+        let ack = self.get_client().reload_units().await?;
+        let _ = self.get_client().wait_action(&ack.action_id).await;
+        Ok(())
+    }
+
     /// Проверить состояние сервиса с таймаутом
     async fn wait_for_service_state(
         &self,

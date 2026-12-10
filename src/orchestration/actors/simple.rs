@@ -1,4 +1,3 @@
-use chrono::TimeDelta;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::pin::Pin;
@@ -12,13 +11,16 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, instrument, warn};
 
 use crate::common::DEFAULT_TIMEOUT;
+use crate::common::env::get_proc_root;
+use crate::common::proc::ProcessMark;
 use crate::config::service::{KillMode, LogSection, RestartPolicy, ServiceSection, ServiceType};
 use crate::log_collector::prefix_sink::DynamicPrefixContext;
 use crate::log_collector::service::{log_section_to_config, spawn_with_logging};
 use crate::orchestration::actors::common::{
-    InternalMsg, LOG_COLLECTOR_GRACE_PERIOD, cleanup_child_and_log,
-    cleanup_child_and_log_with_kill_mode, compute_restart_decision, is_process_alive,
-    run_exec_start_pre, signal_process,
+    InternalMsg, LOG_COLLECTOR_GRACE_PERIOD, RestartTimer, apply_start_failure, cancel_restart,
+    cleanup_child_and_log, cleanup_child_and_log_with_kill_mode, compute_restart_decision,
+    is_process_alive, run_exec_start_pre, schedule_restart, signal_process, signal_process_group,
+    wait_for_group_exit,
 };
 use crate::orchestration::actors::core::ServiceActorCore;
 use crate::orchestration::actors::{ServiceActor, ServiceHandle};
@@ -53,6 +55,11 @@ pub struct SimpleServiceActor {
     // AdoptSurvivors: PGID of the process group and adopted PID after exec-upgrade
     pgid: Option<i32>,
     adopted_pid: Option<i32>,
+    // What tells the adopted process apart from a later process with the same PID.
+    adopted_mark: ProcessMark,
+
+    // timer of a pending automatic restart (service is in Backoff meanwhile)
+    restart_timer: RestartTimer,
 }
 
 impl SimpleServiceActor {
@@ -121,6 +128,8 @@ impl SimpleServiceActor {
             prefix_ctx: None,
             pgid: None,
             adopted_pid: None,
+            adopted_mark: ProcessMark::default(),
+            restart_timer: None,
         }
     }
 
@@ -131,8 +140,10 @@ impl SimpleServiceActor {
         ) {
             return Ok(());
         }
+        // Starting now: a restart that was scheduled for later is no longer needed.
+        cancel_restart(&mut self.core, &mut self.restart_timer);
 
-        warn!(service=%self.core.name, state=?self.core.state, "starting service");
+        info!(service=%self.core.name, state=?self.core.state, "starting service");
         self.core.publish_state(ServiceState::Starting);
 
         // Build runtime env for ExecStartPre (LAST_PID from previous run if available)
@@ -150,7 +161,7 @@ impl SimpleServiceActor {
                 (false, exec_start_pre.as_str())
             };
 
-            warn!(service=%self.core.name, command=%cmd, ignore_errors=ignore_err, "running ExecStartPre");
+            info!(service=%self.core.name, command=%cmd, ignore_errors=ignore_err, "running ExecStartPre");
             // mk_spawn_spec_with_runtime_env now handles expand_env_vars internally
             let spec = self
                 .core
@@ -181,7 +192,7 @@ impl SimpleServiceActor {
         let spec = self
             .core
             .mk_spawn_spec_with_runtime_env(&self.core.service.exec_start, &runtime_env)?;
-        warn!(service=%self.core.name, command=?spec.argv, "spawning ExecStart");
+        info!(service=%self.core.name, command=?spec.argv, "spawning ExecStart");
         let log_cfg = match &self.log {
             Some(l) => Some(log_section_to_config(l, Some(&self.core.name))?),
             None => None,
@@ -212,14 +223,30 @@ impl SimpleServiceActor {
         Ok(())
     }
 
+    /// Clears the references to the process after it is gone.
+    fn forget_process(&mut self) {
+        self.core.pid = None;
+        self.core.pgid = None;
+        self.adopted_pid = None;
+        self.pgid = None;
+    }
+
     async fn do_stop(&mut self) -> Result<()> {
-        if !matches!(
-            self.core.state,
-            ServiceState::Running | ServiceState::Starting
-        ) {
-            return Ok(());
+        // A stop always cancels a pending automatic restart.
+        cancel_restart(&mut self.core, &mut self.restart_timer);
+        match self.core.state {
+            ServiceState::Running | ServiceState::Starting => {}
+            ServiceState::Failed | ServiceState::Backoff => {
+                // Nothing to signal. The stop resets the service so that it stays
+                // down instead of being restarted or reported as failed.
+                info!(service=%self.core.name, state=?self.core.state, "resetting service to Stopped");
+                self.forget_process();
+                self.core.publish_state(ServiceState::Stopped);
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
-        warn!(service=%self.core.name, state=?self.core.state, "stopping service");
+        info!(service=%self.core.name, state=?self.core.state, "stopping service");
         self.core.publish_state(ServiceState::Stopping);
 
         if let Some(exec_stop) = &self.core.service.exec_stop {
@@ -236,7 +263,7 @@ impl SimpleServiceActor {
                 .mk_spawn_spec_with_runtime_env(exec_stop, &runtime_env)
             {
                 Ok(spec) if !spec.argv.is_empty() => {
-                    warn!(service=%self.core.name, command=?spec.argv, "running ExecStop");
+                    info!(service=%self.core.name, command=?spec.argv, "running ExecStop");
                     let runner = self.core.runner.clone();
                     let timeout = self.core.kill_timeout;
                     // We run ExecStop and wait for it with timeout
@@ -265,34 +292,34 @@ impl SimpleServiceActor {
         if let Some(child) = &self.child {
             match self.core.service.kill_mode {
                 KillMode::ControlGroup => {
-                    warn!(service=%self.core.name, pid=?self.core.pid, "sending SIGTERM to process group");
+                    info!(service=%self.core.name, pid=?self.core.pid, "sending SIGTERM to process group");
                     let _ = child.signal_group(ProcessSignal::Term);
                 }
                 KillMode::Mixed | KillMode::Process => {
-                    warn!(service=%self.core.name, pid=?self.core.pid, "sending SIGTERM to main process only");
+                    info!(service=%self.core.name, pid=?self.core.pid, "sending SIGTERM to main process only");
                     let _ = child.signal(ProcessSignal::Term);
                 }
                 KillMode::None => {
-                    warn!(service=%self.core.name, pid=?self.core.pid, "KillMode=none, skipping SIGTERM");
+                    info!(service=%self.core.name, pid=?self.core.pid, "KillMode=none, skipping SIGTERM");
                 }
             }
-        } else if let Some(adopted) = self.adopted_pid {
+        } else if let Some(adopted) = self.living_adopted_pid() {
             // Adopted mode: signal via signal_process() (negative PID = process group)
             match self.core.service.kill_mode {
                 KillMode::ControlGroup => {
                     if let Some(pgid) = self.pgid {
-                        warn!(service=%self.core.name, pgid, "sending SIGTERM to process group (adopted)");
-                        let _ = signal_process(-pgid, libc::SIGTERM);
+                        info!(service=%self.core.name, pgid, "sending SIGTERM to process group (adopted)");
+                        signal_process_group(pgid, adopted, libc::SIGTERM);
                     } else {
                         let _ = signal_process(adopted, libc::SIGTERM);
                     }
                 }
                 KillMode::Mixed | KillMode::Process => {
-                    warn!(service=%self.core.name, pid=adopted, "sending SIGTERM to adopted process");
+                    info!(service=%self.core.name, pid=adopted, "sending SIGTERM to adopted process");
                     let _ = signal_process(adopted, libc::SIGTERM);
                 }
                 KillMode::None => {
-                    warn!(service=%self.core.name, pid=adopted, "KillMode=none, skipping SIGTERM (adopted)");
+                    info!(service=%self.core.name, pid=adopted, "KillMode=none, skipping SIGTERM (adopted)");
                 }
             }
         }
@@ -316,7 +343,8 @@ impl SimpleServiceActor {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
                         if let Some(pid) = self.adopted_pid {
-                            if !is_process_alive(pid) {
+                            // A reused PID is "alive", but the adopted process is gone.
+                            if !is_process_alive(pid) || self.adopted_pid_was_reused(pid) {
                                 exit_status = Some(ExitStatus { code: None, signal: None });
                                 waited = true;
                                 break;
@@ -344,10 +372,10 @@ impl SimpleServiceActor {
                         let _ = child.signal_group(ProcessSignal::Kill);
                     }
                 }
-            } else if let Some(adopted) = self.adopted_pid {
+            } else if let Some(adopted) = self.living_adopted_pid() {
                 if let Some(pgid) = self.pgid {
                     warn!(service=%self.core.name, pgid, "stop timeout, sending SIGKILL to process group (adopted)");
-                    let _ = signal_process(-pgid, libc::SIGKILL);
+                    signal_process_group(pgid, adopted, libc::SIGKILL);
                 } else {
                     let _ = signal_process(adopted, libc::SIGKILL);
                 }
@@ -371,9 +399,26 @@ impl SimpleServiceActor {
                 })
                 .await;
         }
-        self.core.pid = None;
-        self.adopted_pid = None;
-        self.pgid = None;
+        // The main process is gone, but the rest of the process group (workers of
+        // a wrapper script, helper processes) may still be shutting down after
+        // their SIGTERM: they get what is left of the stop timeout instead of a
+        // SIGKILL the moment the main process exits.
+        if waited
+            && !matches!(self.core.service.kill_mode, KillMode::Process)
+            && let Some(pgid) = self.pgid
+        {
+            let remaining = deadline
+                .deadline()
+                .saturating_duration_since(tokio::time::Instant::now());
+            if !wait_for_group_exit(pgid, remaining).await {
+                warn!(
+                    service=%self.core.name,
+                    pgid,
+                    "processes of the group are still alive after the stop timeout"
+                );
+            }
+        }
+        self.forget_process();
         cleanup_child_and_log_with_kill_mode(
             &mut self.child,
             &mut self.log_handle,
@@ -384,22 +429,42 @@ impl SimpleServiceActor {
         Ok(())
     }
 
-    async fn do_kill(&mut self) -> Result<()> {
+    /// Stops the service immediately with SIGKILL; it is not restarted.
+    ///
+    /// With `main_only` the children of the service are left alone (like
+    /// `KillMode=process`), otherwise the whole process group is killed.
+    async fn do_kill(&mut self, main_only: bool) -> Result<()> {
         if self.core.state == ServiceState::Stopped {
             return Ok(());
         }
-        warn!(service=%self.core.name, state=?self.core.state, "killing service (SIGKILL)");
+        // Killing a service also cancels a pending automatic restart.
+        cancel_restart(&mut self.core, &mut self.restart_timer);
+        info!(
+            service = %self.core.name,
+            state = ?self.core.state,
+            main_only,
+            "killing service (SIGKILL)"
+        );
         if self.core.state != ServiceState::Stopping {
             self.core.publish_state(ServiceState::Stopping);
         }
 
         if let Some(child) = &self.child {
-            let _ = child.signal_group(ProcessSignal::Kill);
-        } else if let Some(pgid) = self.pgid {
-            warn!(service=%self.core.name, pgid, "sending SIGKILL to process group (adopted)");
-            let _ = signal_process(-pgid, libc::SIGKILL);
-        } else if let Some(adopted) = self.adopted_pid {
-            let _ = signal_process(adopted, libc::SIGKILL);
+            if main_only {
+                let _ = child.signal(ProcessSignal::Kill);
+            } else {
+                let _ = child.signal_group(ProcessSignal::Kill);
+            }
+        } else if let Some(adopted) = self.living_adopted_pid() {
+            match (main_only, self.pgid) {
+                (false, Some(pgid)) => {
+                    info!(service=%self.core.name, pgid, "sending SIGKILL to process group (adopted)");
+                    signal_process_group(pgid, adopted, libc::SIGKILL);
+                }
+                _ => {
+                    let _ = signal_process(adopted, libc::SIGKILL);
+                }
+            }
         }
 
         let mut exit_status: Option<ExitStatus> = None;
@@ -421,10 +486,17 @@ impl SimpleServiceActor {
                 })
                 .await;
         }
-        self.core.pid = None;
-        self.adopted_pid = None;
-        self.pgid = None;
-        cleanup_child_and_log(&mut self.child, &mut self.log_handle).await;
+        self.forget_process();
+        cleanup_child_and_log_with_kill_mode(
+            &mut self.child,
+            &mut self.log_handle,
+            if main_only {
+                KillMode::Process
+            } else {
+                KillMode::ControlGroup
+            },
+        )
+        .await;
         self.core.publish_state(ServiceState::Stopped);
         Ok(())
     }
@@ -448,7 +520,7 @@ impl SimpleServiceActor {
                 .mk_spawn_spec_with_runtime_env(exec_reload, &runtime_env)
             {
                 Ok(spec) if !spec.argv.is_empty() => {
-                    warn!(service=%self.core.name, command=?spec.argv, "reloading service via ExecReload");
+                    info!(service=%self.core.name, command=?spec.argv, "reloading service via ExecReload");
                     let runner = self.core.runner.clone();
                     tokio::spawn(async move {
                         match runner.spawn(spec) {
@@ -469,14 +541,35 @@ impl SimpleServiceActor {
         } else {
             // Default behavior: send HUP to the process group
             if let Some(child) = &self.child {
-                warn!(service=%self.core.name, pid=?self.core.pid, "reloading service via SIGHUP");
+                info!(service=%self.core.name, pid=?self.core.pid, "reloading service via SIGHUP");
                 let _ = child.signal_group(ProcessSignal::Hup);
             } else if let Some(pgid) = self.pgid {
-                warn!(service=%self.core.name, pgid, "reloading adopted service via SIGHUP to group");
-                let _ = signal_process(-pgid, libc::SIGHUP);
+                info!(service=%self.core.name, pgid, "reloading adopted service via SIGHUP to group");
+                signal_process_group(
+                    pgid,
+                    self.living_adopted_pid().unwrap_or(pgid),
+                    libc::SIGHUP,
+                );
             }
         }
         Ok(())
+    }
+
+    /// Whether the adopted process exited and its PID was given to a different
+    /// process. That one is "alive", but it is not the process of the service.
+    fn adopted_pid_was_reused(&self, pid: i32) -> bool {
+        self.adopted_mark.matches(pid, get_proc_root()) == Some(false)
+    }
+
+    /// The adopted process, unless its PID belongs to a different process now:
+    /// nothing may be sent to that one.
+    fn living_adopted_pid(&self) -> Option<i32> {
+        let adopted = self.adopted_pid?;
+        if self.adopted_pid_was_reused(adopted) {
+            warn!(service=%self.core.name, pid=adopted, "PID of the adopted process belongs to another process; it is not signalled");
+            return None;
+        }
+        Some(adopted)
     }
 
     /// Scan the process group for surviving non-zombie processes.
@@ -504,7 +597,7 @@ impl SimpleServiceActor {
         {
             if let Some(new_pid) = self.try_adopt_survivors() {
                 let old_pid = self.core.pid.unwrap_or(-1);
-                warn!(
+                info!(
                     service=%self.core.name, old_pid, new_pid,
                     "original process exited cleanly, adopting survivor in process group"
                 );
@@ -519,6 +612,7 @@ impl SimpleServiceActor {
                 // inherited pipe write-ends held open by the surviving process.
 
                 self.adopted_pid = Some(new_pid);
+                self.adopted_mark = ProcessMark::capture(new_pid, get_proc_root());
                 self.core.pid = Some(new_pid);
                 self.core.last_known_pid = Some(new_pid);
                 if let Some(ctx) = &self.prefix_ctx {
@@ -546,7 +640,7 @@ impl SimpleServiceActor {
 
                 return; // Stay in Running state, skip restart logic
             }
-            warn!(
+            info!(
                 service=%self.core.name,
                 "adopt_survivors enabled but no survivors in process group, proceeding with normal exit"
             );
@@ -563,16 +657,21 @@ impl SimpleServiceActor {
                 status,
             })
             .await;
-        self.core.pid = None;
+        self.forget_process();
         cleanup_child_and_log(&mut self.child, &mut self.log_handle).await;
+        self.finish_exit(status, "service exited").await;
+    }
 
-        // Handle restart policy using common function
+    /// Applies the restart policy to a process exit: schedules an automatic
+    /// restart (the actor loop keeps processing commands meanwhile) or moves the
+    /// service to its terminal state.
+    async fn finish_exit(&mut self, status: ExitStatus, reason: &str) {
         let is_oneshot = matches!(self.core.service.r#type, ServiceType::Oneshot);
         let decision = compute_restart_decision(&self.core.restart_policy, &status, is_oneshot);
 
         // Handle halt request
         if decision.halt_requested {
-            warn!(service=%self.core.name, status=?status, "service crashed with Restart=halt, requesting system halt");
+            error!(service=%self.core.name, status=?status, "service crashed with Restart=halt, requesting system halt");
             let _ = self
                 .core
                 .event_tx
@@ -592,26 +691,7 @@ impl SimpleServiceActor {
                 && !is_oneshot);
 
         if should_restart {
-            self.core.restarts = self.core.restarts.saturating_add(1);
-            if let Some(ctx) = &self.prefix_ctx {
-                ctx.restarts.store(self.core.restarts, Ordering::Relaxed);
-            }
-            self.core.publish_state(ServiceState::Backoff);
-            let after = self.core.restart_sec;
-            warn!(service=%self.core.name, status=?status, restarts=self.core.restarts, after=?after, policy=?self.core.restart_policy, "service exited, restarting");
-            self.core.next_restart_at =
-                Some(self.core.time.now_utc() + TimeDelta::milliseconds(after.as_millis() as i64));
-            let _ = self
-                .core
-                .event_tx
-                .send(ServiceEvent::RestartScheduled {
-                    name: self.core.name.clone(),
-                    after_ms: after.as_millis() as u64,
-                })
-                .await;
-            tokio::time::sleep(after).await;
-            self.core.next_restart_at = None;
-            let _ = self.do_start().await;
+            schedule_restart(&mut self.core, &mut self.restart_timer, reason);
         } else {
             let log_msg = if is_oneshot {
                 "oneshot service exited"
@@ -628,8 +708,10 @@ impl SimpleServiceActor {
         let Some(adopted) = self.adopted_pid.take() else {
             return;
         };
-        warn!(service=%self.core.name, pid=adopted, "adopted process exited");
+        self.adopted_mark = ProcessMark::default();
+        info!(service=%self.core.name, pid=adopted, "adopted process exited");
 
+        // The adopted process is not a child of runr: its exit status is unknown.
         let status = ExitStatus {
             code: None,
             signal: None,
@@ -645,8 +727,7 @@ impl SimpleServiceActor {
             })
             .await;
 
-        self.core.pid = None;
-        self.pgid = None;
+        self.forget_process();
 
         // Clean up log handle: pipe write-ends are closed, LogCollector should get EOF.
         if let Some(h) = self.log_handle.take() {
@@ -659,45 +740,19 @@ impl SimpleServiceActor {
             }
         }
 
-        let is_oneshot = matches!(self.core.service.r#type, ServiceType::Oneshot);
-        let decision = compute_restart_decision(&self.core.restart_policy, &status, is_oneshot);
+        self.finish_exit(status, "adopted process exited").await;
+    }
 
-        if decision.halt_requested {
-            warn!(service=%self.core.name, "adopted process exited with Restart=halt, requesting system halt");
-            let _ = self
-                .core
-                .event_tx
-                .send(ServiceEvent::HaltRequested {
-                    name: self.core.name.clone(),
-                    status,
-                })
-                .await;
-        }
-
-        if decision.should_restart {
-            self.core.restarts = self.core.restarts.saturating_add(1);
-            if let Some(ctx) = &self.prefix_ctx {
-                ctx.restarts.store(self.core.restarts, Ordering::Relaxed);
-            }
-            self.core.publish_state(ServiceState::Backoff);
-            let after = self.core.restart_sec;
-            warn!(service=%self.core.name, restarts=self.core.restarts, after=?after, "adopted process exited, restarting");
-            self.core.next_restart_at =
-                Some(self.core.time.now_utc() + TimeDelta::milliseconds(after.as_millis() as i64));
-            let _ = self
-                .core
-                .event_tx
-                .send(ServiceEvent::RestartScheduled {
-                    name: self.core.name.clone(),
-                    after_ms: after.as_millis() as u64,
-                })
-                .await;
-            tokio::time::sleep(after).await;
-            self.core.next_restart_at = None;
-            let _ = self.do_start().await;
-        } else {
-            info!(service=%self.core.name, new_state=?decision.new_state, "adopted process exited, transitioning");
-            self.core.publish_state(decision.new_state);
+    /// Starts the service and applies the restart policy when the start command
+    /// itself cannot be built (bad environment file, unknown user, ...).
+    async fn start(&mut self) {
+        if let Err(e) = self.do_start().await {
+            apply_start_failure(
+                &mut self.core,
+                &mut self.restart_timer,
+                format!("cannot start service: {e}"),
+            )
+            .await;
         }
     }
 
@@ -706,18 +761,7 @@ impl SimpleServiceActor {
     async fn handle_command(&mut self, cmd: ServiceCommand) -> ControlFlow<()> {
         match cmd {
             ServiceCommand::Start => {
-                if let Err(e) = self.do_start().await {
-                    error!(error=%e, "start failed");
-                    self.core.publish_state(ServiceState::Failed);
-                    let _ = self
-                        .core
-                        .event_tx
-                        .send(ServiceEvent::Failed {
-                            name: self.core.name.clone(),
-                            error: e.to_string(),
-                        })
-                        .await;
-                }
+                self.start().await;
                 ControlFlow::Continue(())
             }
             ServiceCommand::Stop => {
@@ -727,7 +771,11 @@ impl SimpleServiceActor {
                 ControlFlow::Continue(())
             }
             ServiceCommand::Kill => {
-                self.do_kill().await.ok();
+                self.do_kill(false).await.ok();
+                ControlFlow::Continue(())
+            }
+            ServiceCommand::KillMain => {
+                self.do_kill(true).await.ok();
                 ControlFlow::Continue(())
             }
             ServiceCommand::Reload => {
@@ -744,37 +792,22 @@ impl SimpleServiceActor {
             }
             ServiceCommand::UpdateConfig(new_config) => {
                 let was_failed = self.core.state == ServiceState::Failed;
+                let is_oneshot = matches!(new_config.r#type, ServiceType::Oneshot);
                 self.core.update_config(*new_config);
-                // If service was Failed and new restart policy allows restart,
-                // schedule a restart so the updated config takes effect immediately
+                // A Failed service whose new restart policy allows it is started again
+                // on reload. Oneshots are never restarted automatically.
                 if was_failed
+                    && !is_oneshot
                     && matches!(
                         self.core.restart_policy,
                         RestartPolicy::Always | RestartPolicy::OnFailure
                     )
                 {
-                    self.core.restarts = self.core.restarts.saturating_add(1);
-                    if let Some(ctx) = &self.prefix_ctx {
-                        ctx.restarts.store(self.core.restarts, Ordering::Relaxed);
-                    }
-                    self.core.publish_state(ServiceState::Backoff);
-                    let after = self.core.restart_sec;
-                    warn!(service=%self.core.name, restarts=self.core.restarts, after=?after, policy=?self.core.restart_policy, "config updated while Failed, restarting with new policy");
-                    self.core.next_restart_at = Some(
-                        self.core.time.now_utc()
-                            + TimeDelta::milliseconds(after.as_millis() as i64),
+                    schedule_restart(
+                        &mut self.core,
+                        &mut self.restart_timer,
+                        "config updated while Failed",
                     );
-                    let _ = self
-                        .core
-                        .event_tx
-                        .send(ServiceEvent::RestartScheduled {
-                            name: self.core.name.clone(),
-                            after_ms: after.as_millis() as u64,
-                        })
-                        .await;
-                    tokio::time::sleep(after).await;
-                    self.core.next_restart_at = None;
-                    let _ = self.do_start().await;
                 }
                 ControlFlow::Continue(())
             }
@@ -875,51 +908,31 @@ impl ServiceActor for SimpleServiceActor {
                         }
                         Some(InternalMsg::ExecStartPreOk) => {
                             if self.core.state == ServiceState::Starting
-                                && let Err(e) = self.spawn_exec_start().await {
-                                    error!(error=%e, "Failed to spawn ExecStart after ExecStartPre");
-                                    self.core.publish_state(ServiceState::Failed);
-                                }
+                                && let Err(e) = self.spawn_exec_start().await
+                            {
+                                apply_start_failure(
+                                    &mut self.core,
+                                    &mut self.restart_timer,
+                                    format!("cannot spawn ExecStart: {e}"),
+                                )
+                                .await;
+                            }
                         }
                         Some(InternalMsg::ExecStartPreErr { error }) => {
                             if self.core.state == ServiceState::Starting {
-                                error!(error=%error, "ExecStartPre failed");
-                                let _ = self.core.event_tx.send(ServiceEvent::Failed { name: self.core.name.clone(), error }).await;
-
-                                // If ExecStartPre fails, transition to Failed or Backoff based on Restart policy
-                                if matches!(self.core.service.r#type, ServiceType::Oneshot) {
-                                    self.core.publish_state(ServiceState::Failed);
-                                } else {
-                                    match self.core.restart_policy {
-                                        RestartPolicy::No => {
-                                            self.core.publish_state(ServiceState::Failed);
-                                        }
-                                        RestartPolicy::Always | RestartPolicy::OnFailure => {
-                                            self.core.restarts = self.core.restarts.saturating_add(1);
-                                            if let Some(ctx) = &self.prefix_ctx {
-                                                ctx.restarts.store(self.core.restarts, Ordering::Relaxed);
-                                            }
-                                            self.core.publish_state(ServiceState::Backoff);
-                                            let after = self.core.restart_sec;
-                                            self.core.next_restart_at = Some(self.core.time.now_utc() + TimeDelta::milliseconds(after.as_millis() as i64));
-                                            let _ = self.core.event_tx.send(ServiceEvent::RestartScheduled { name: self.core.name.clone(), after_ms: after.as_millis() as u64 }).await;
-                                        }
-                                        RestartPolicy::Halt => {
-                                            // ExecStartPre failure with Restart=halt - trigger system halt
-                                            info!(service=%self.core.name, "ExecStartPre failed with Restart=halt, requesting system halt");
-                                            // Create a fake exit status to indicate failure
-                                            let fake_status = ExitStatus { code: Some(1), signal: None };
-                                            let _ = self.core.event_tx.send(ServiceEvent::HaltRequested { name: self.core.name.clone(), status: fake_status }).await;
-                                            self.core.publish_state(ServiceState::Failed);
-                                        }
-                                    }
-                                }
+                                // Failed, restarted after RestartSec or halted, depending on Restart=
+                                apply_start_failure(
+                                    &mut self.core,
+                                    &mut self.restart_timer,
+                                    format!("ExecStartPre failed: {error}"),
+                                )
+                                .await;
                             }
                         }
                         Some(InternalMsg::SpawnErr { error }) => {
                             if self.core.state == ServiceState::Starting {
-                                error!(error=%error, "start failed");
-                                self.core.publish_state(ServiceState::Failed);
-                                let _ = self.core.event_tx.send(ServiceEvent::Failed { name: self.core.name.clone(), error }).await;
+                                apply_start_failure(&mut self.core, &mut self.restart_timer, error)
+                                    .await;
                             }
                         }
                         Some(InternalMsg::ExecStartOk { .. }) => {
@@ -934,6 +947,13 @@ impl ServiceActor for SimpleServiceActor {
                         let _ = child.signal_group(ProcessSignal::Kill);
                     }
                     start_timeout = None;
+                }
+                // The delay of a pending automatic restart (state Backoff) has elapsed
+                _ = async { self.restart_timer.as_mut().unwrap().await }, if self.restart_timer.is_some() => {
+                    self.restart_timer = None;
+                    self.core.next_restart_at = None;
+                    info!(service=%self.core.name, "restart delay elapsed, starting service");
+                    self.start().await;
                 }
                 // Enable the child wait branch only when a child exists
                 // to avoid a ready future that would block command handling.
@@ -953,18 +973,22 @@ impl ServiceActor for SimpleServiceActor {
                 }
                 // AdoptSurvivors: poll adopted process liveness (mutually exclusive with child.wait)
                 _ = alive_check.tick(), if self.adopted_pid.is_some() && self.core.state == ServiceState::Running => {
+                    // The adopted process may have been replaced by a new process
+                    // that got its PID: that one is alive, the service is not.
                     if let Some(adopted) = self.adopted_pid
-                        && !is_process_alive(adopted)
+                        && (!is_process_alive(adopted)
+                            || self.adopted_pid_was_reused(adopted))
                     {
                         // Check for chain upgrade (A→B→C)
                         if let Some(next) = self.try_adopt_survivors()
                             && next != adopted
                         {
-                            warn!(
+                            info!(
                                 service=%self.core.name, old_pid=adopted, new_pid=next,
                                 "chain adoption: adopted process exited, new survivor found"
                             );
                             self.adopted_pid = Some(next);
+                            self.adopted_mark = ProcessMark::capture(next, get_proc_root());
                             self.core.pid = Some(next);
                             self.core.last_known_pid = Some(next);
                             if let Some(ctx) = &self.prefix_ctx {

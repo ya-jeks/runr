@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use super::transport::HttpTransport;
+use super::transport::{HttpTransport, url_escape};
 use crate::http::dto;
 
 /// Units-related API methods (listing, reloading).
@@ -26,7 +26,7 @@ impl<'a> UnitsApi<'a> {
 
     pub async fn get_config(&self, name: &str) -> Result<dto::UnitConfigText> {
         self.transport
-            .get_json(&format!("/api/v1/units/{}/config", name))
+            .get_json(&format!("/api/v1/units/{}/config", url_escape(name)))
             .await
     }
 }

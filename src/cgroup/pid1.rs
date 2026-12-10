@@ -56,7 +56,7 @@ fn build_subtree_control_content(available: &[String], required: &[&str]) -> Str
 /// 5. Enables available controllers in the root cgroup's subtree_control
 ///
 /// After initialization, the cgroup hierarchy looks like:
-/// ```
+/// ```text
 /// /sys/fs/cgroup/
 /// └── runr/           # PID 1 + all child processes (leaf cgroup)
 ///     └── cgroup.procs  # PID 1 and child PIDs here

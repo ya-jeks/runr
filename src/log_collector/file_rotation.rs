@@ -13,6 +13,32 @@ use tracing::{debug, error, info, instrument};
 use crate::log_collector::sink::LogError;
 use crate::log_collector::time::TimeProvider;
 
+/// Recognizes the files produced by log rotation: `<unix-seconds>.log`,
+/// `<unix-seconds>_<n>.log` and their gzip form `<name>.gz`.
+///
+/// Retention uses it so that it never deletes files it did not create: the log
+/// directory is often shared with the service's own files.
+pub(crate) fn is_rotated_log_file(file_name: &str) -> bool {
+    let stem = file_name.strip_suffix(".gz").unwrap_or(file_name);
+    let Some(stem) = stem.strip_suffix(".log") else {
+        return false;
+    };
+    let mut parts = stem.split('_');
+    let timestamp = parts.next().unwrap_or("");
+    // Seconds since the epoch: 10 digits for 2001..2286, a little slack on both sides.
+    if !(9..=11).contains(&timestamp.len()) || !timestamp.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(counter) => {
+            !counter.is_empty()
+                && counter.bytes().all(|b| b.is_ascii_digit())
+                && parts.next().is_none()
+        }
+    }
+}
+
 /// Manages log file rotation and compression.
 pub struct FileRotation {
     dir: PathBuf,
@@ -47,17 +73,21 @@ impl FileRotation {
                 })?;
         }
 
-        // Generate a unique name if a file with the same timestamp already exists
+        // Generate a unique name if a file with the same timestamp already exists.
+        // The compressed form counts as taken too: once the archive of an earlier
+        // rotation exists, reusing the name would make the next archive overwrite
+        // it and that slice of the log would be lost.
         let mut rotated = self.dir.join(format!("{}.log", ts));
-        if fs::metadata(&rotated).await.is_ok() {
+        if name_taken(&rotated).await {
             let mut counter = 1;
-            while fs::metadata(self.dir.join(format!("{}_{}.log", ts, counter)))
-                .await
-                .is_ok()
-            {
+            loop {
+                let candidate = self.dir.join(format!("{}_{}.log", ts, counter));
+                if !name_taken(&candidate).await {
+                    rotated = candidate;
+                    break;
+                }
                 counter += 1;
             }
-            rotated = self.dir.join(format!("{}_{}.log", ts, counter));
         }
 
         info!(from = %current.display(), to = %rotated.display(), "rotating log file");
@@ -100,6 +130,14 @@ impl FileRotation {
     }
 }
 
+/// Whether `path` or its gzip form (`<path>.gz`) exists.
+async fn name_taken(path: &Path) -> bool {
+    fs::metadata(path).await.is_ok()
+        || fs::metadata(PathBuf::from(format!("{}.gz", path.display())))
+            .await
+            .is_ok()
+}
+
 /// Compress file from src to dst using gzip.
 #[instrument]
 async fn gzip_compress(src: &Path, dst: &Path) -> io::Result<()> {
@@ -109,4 +147,70 @@ async fn gzip_compress(src: &Path, dst: &Path) -> io::Result<()> {
     tokio::io::copy(&mut input, &mut enc).await?;
     enc.shutdown().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::time::Duration;
+
+    struct FixedTime(SystemTime);
+
+    impl TimeProvider for FixedTime {
+        fn now(&self) -> SystemTime {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn should_not_reuse_the_name_of_an_already_compressed_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let time = Arc::new(FixedTime(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ));
+        let rotation = FileRotation::new(dir.path().to_path_buf(), time);
+
+        // First rotation of this second: already compressed, its .log is gone.
+        std::fs::write(dir.path().join("current.log"), b"first").unwrap();
+        let first = rotation.rotate_current_file("current.log").await.unwrap();
+        assert_eq!(first.file_name(), Some(OsStr::new("1700000000.log")));
+        std::fs::write(dir.path().join("1700000000.log.gz"), b"archive").unwrap();
+        std::fs::remove_file(&first).unwrap();
+
+        // A second rotation in the same second must not overwrite that archive.
+        std::fs::write(dir.path().join("current.log"), b"second").unwrap();
+        let second = rotation.rotate_current_file("current.log").await.unwrap();
+        assert_eq!(second.file_name(), Some(OsStr::new("1700000000_1.log")));
+        assert_eq!(
+            std::fs::read(dir.path().join("1700000000.log.gz")).unwrap(),
+            b"archive"
+        );
+    }
+
+    #[test]
+    fn should_recognize_only_files_created_by_rotation() {
+        for own in [
+            "1700000000.log",
+            "1700000000_1.log",
+            "1700000000.log.gz",
+            "1700000000_12.log.gz",
+        ] {
+            assert!(is_rotated_log_file(own), "{own} is a rotated log file");
+        }
+        // Files of other tools that may share the log directory.
+        for foreign in [
+            "current.log",
+            "postgresql-2026-12-01.log",
+            "postgresql.log",
+            "wal-g-backup.log.gz",
+            "app.log",
+            "notes.txt",
+            "1700000000.log.gz.tmp",
+            "1700000000_extra.log",
+            "17.log",
+        ] {
+            assert!(!is_rotated_log_file(foreign), "{foreign} is not ours");
+        }
+    }
 }

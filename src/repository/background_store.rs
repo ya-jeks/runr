@@ -133,6 +133,63 @@ impl BackgroundStore {
         &self.path
     }
 
+    /// Path of the lock file that serializes writers.
+    ///
+    /// The lock is deliberately not taken on the database file itself: writers
+    /// replace it with a rename, so two writers would lock two different inodes
+    /// and the second one would read stale content and silently overwrite the
+    /// change of the first one (a recorded exit code got lost this way).
+    fn lock_path(&self) -> PathBuf {
+        let mut lock = self.path.as_os_str().to_os_string();
+        lock.push(".lock");
+        PathBuf::from(lock)
+    }
+
+    /// Takes the exclusive writer lock. It is released when the returned file is dropped.
+    fn exclusive_lock(&self) -> Result<File> {
+        use std::os::unix::io::AsRawFd;
+
+        // Ensure parent directory exists
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .with_context(|| format!("failed to open {}", self.lock_path().display()))?;
+
+        // SAFETY: flock(2) only changes the lock state of this file descriptor.
+        let locked = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if locked != 0 {
+            return Err(anyhow::anyhow!(
+                "failed to acquire exclusive lock on {}",
+                self.lock_path().display()
+            ));
+        }
+        Ok(lock_file)
+    }
+
+    /// Replaces the database file atomically (`tmp` + fsync + rename).
+    fn write_atomic(&self, db: &BackgroundDb) -> Result<()> {
+        let tmp_path = self.path.with_extension("json.tmp");
+        let mut tmp_file = File::create(&tmp_path)
+            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+        let json = serde_json::to_string_pretty(db)?;
+        tmp_file.write_all(json.as_bytes())?;
+        tmp_file.sync_all()?;
+        std::fs::rename(&tmp_path, &self.path).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                tmp_path.display(),
+                self.path.display()
+            )
+        })
+    }
+
     /// Load the database from disk with shared lock
     pub fn load(&self) -> Result<BackgroundDb> {
         if !self.path.exists() {
@@ -164,77 +221,42 @@ impl BackgroundStore {
         match serde_json::from_str::<BackgroundDb>(&contents) {
             Ok(db) => Ok(db),
             Err(e) => {
+                // Never delete the file: it is the only record of every background
+                // job. Keep it for inspection and start with an empty database.
+                let corrupted = self.path.with_extension("json.corrupt");
                 error!(
                     path = %self.path.display(),
                     error = %e,
-                    "failed to parse background.json, removing corrupted file"
+                    preserved = %corrupted.display(),
+                    "failed to parse background.json; the file is kept aside"
                 );
-                // Remove corrupted file and return empty db
-                let _ = std::fs::remove_file(&self.path);
+                std::fs::rename(&self.path, &corrupted).with_context(|| {
+                    format!(
+                        "failed to move the unreadable {} aside",
+                        self.path.display()
+                    )
+                })?;
                 Ok(BackgroundDb::default())
             }
         }
     }
 
-    /// Save the database to disk with exclusive lock and atomic write
+    /// Save the database to disk with the exclusive lock and an atomic write.
     pub fn save(&self, db: &BackgroundDb) -> Result<()> {
-        // Ensure parent directory exists
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Create/open file for exclusive lock
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)
-            .with_context(|| format!("failed to open {} for locking", self.path.display()))?;
-
-        // Acquire exclusive lock
-        use std::os::unix::io::AsRawFd;
-        let fd = lock_file.as_raw_fd();
-        let lock_result = unsafe { libc::flock(fd, libc::LOCK_EX) };
-        if lock_result != 0 {
-            return Err(anyhow::anyhow!(
-                "failed to acquire exclusive lock on {}",
-                self.path.display()
-            ));
-        }
-
-        // Write to temporary file
-        let tmp_path = self.path.with_extension("json.tmp");
-        let mut tmp_file = File::create(&tmp_path)
-            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
-
-        let json = serde_json::to_string_pretty(db)?;
-        tmp_file.write_all(json.as_bytes())?;
-
-        // Sync to disk
-        tmp_file.sync_all()?;
-
-        // Atomic rename
-        std::fs::rename(&tmp_path, &self.path).with_context(|| {
-            format!(
-                "failed to rename {} to {}",
-                tmp_path.display(),
-                self.path.display()
-            )
-        })?;
-
-        // Unlock
-        unsafe { libc::flock(fd, libc::LOCK_UN) };
-
-        Ok(())
+        let _lock = self.exclusive_lock()?;
+        self.write_atomic(db)
     }
 
-    /// Register a new background service entry
+    /// Register a new background service entry.
+    ///
+    /// Load, insert and write happen under one lock, so a concurrent writer
+    /// cannot have its change overwritten in between.
     pub fn register(&self, entry: BackgroundEntry) -> Result<()> {
-        let mut db = self.load()?;
         let id = entry.id.clone();
+        let _lock = self.exclusive_lock()?;
+        let mut db = self.load()?;
         db.services.insert(id.clone(), entry);
-        self.save(&db)?;
+        self.write_atomic(&db)?;
         info!(id = %id, "registered background service");
         Ok(())
     }
@@ -247,52 +269,10 @@ impl BackgroundStore {
     /// When `update.expected_state` is set, acts as a CAS (compare-and-swap):
     /// returns `Ok(false)` without writing if the current state doesn't match.
     pub fn update(&self, id: &str, update: BackgroundUpdate) -> Result<bool> {
-        use std::os::unix::io::AsRawFd;
+        let _lock = self.exclusive_lock()?;
 
-        // Ensure parent directory exists
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Open (or create) the file and hold LOCK_EX for the entire operation
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)
-            .with_context(|| format!("failed to open {} for update", self.path.display()))?;
-
-        let fd = lock_file.as_raw_fd();
-        let lock_result = unsafe { libc::flock(fd, libc::LOCK_EX) };
-        if lock_result != 0 {
-            return Err(anyhow::anyhow!(
-                "failed to acquire exclusive lock on {}",
-                self.path.display()
-            ));
-        }
-
-        // Read current DB under LOCK_EX
-        let mut db = {
-            let mut contents = String::new();
-            let mut reader = std::io::BufReader::new(&lock_file);
-            reader.read_to_string(&mut contents)?;
-            if contents.is_empty() {
-                BackgroundDb::default()
-            } else {
-                match serde_json::from_str::<BackgroundDb>(&contents) {
-                    Ok(db) => db,
-                    Err(e) => {
-                        error!(
-                            path = %self.path.display(),
-                            error = %e,
-                            "failed to parse background.json during update, using empty db"
-                        );
-                        BackgroundDb::default()
-                    }
-                }
-            }
-        };
+        // Read the current database only after the lock has been taken.
+        let mut db = self.load()?;
 
         let result = if let Some(entry) = db.services.get_mut(id) {
             // CAS guard: if expected_state is set, verify current state matches
@@ -300,7 +280,6 @@ impl BackgroundStore {
                 && entry.state != expected
             {
                 // State already changed by another writer — skip update
-                unsafe { libc::flock(fd, libc::LOCK_UN) };
                 return Ok(false);
             }
 
@@ -322,34 +301,19 @@ impl BackgroundStore {
         };
 
         if result {
-            // Write atomically via tmp + rename, still under LOCK_EX
-            let tmp_path = self.path.with_extension("json.tmp");
-            let mut tmp_file = File::create(&tmp_path)
-                .with_context(|| format!("failed to create {}", tmp_path.display()))?;
-            let json = serde_json::to_string_pretty(&db)?;
-            tmp_file.write_all(json.as_bytes())?;
-            tmp_file.sync_all()?;
-            std::fs::rename(&tmp_path, &self.path).with_context(|| {
-                format!(
-                    "failed to rename {} to {}",
-                    tmp_path.display(),
-                    self.path.display()
-                )
-            })?;
+            self.write_atomic(&db)?;
         }
-
-        // Release lock
-        unsafe { libc::flock(fd, libc::LOCK_UN) };
 
         Ok(result)
     }
 
-    /// Remove a background service entry
+    /// Remove a background service entry (load and write under one lock).
     pub fn remove(&self, id: &str) -> Result<Option<BackgroundEntry>> {
+        let _lock = self.exclusive_lock()?;
         let mut db = self.load()?;
         let removed = db.services.remove(id);
         if removed.is_some() {
-            self.save(&db)?;
+            self.write_atomic(&db)?;
             info!(id = %id, "removed background service");
         }
         Ok(removed)
@@ -382,6 +346,7 @@ impl BackgroundStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     fn create_test_entry(id: &str) -> BackgroundEntry {
@@ -483,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn should_handle_corrupted_file() {
+    fn should_keep_corrupted_file_instead_of_deleting_it() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("background.json");
 
@@ -493,9 +458,101 @@ mod tests {
         let store = BackgroundStore::new(path.clone());
         let db = store.load().unwrap();
 
-        // Should return empty db and remove corrupted file
+        // An empty database is used, but the unreadable file is the only record of
+        // every background job: it is kept aside for inspection, not deleted.
         assert!(db.services.is_empty());
         assert!(!path.exists());
+        let preserved = tmp.path().join("background.json.corrupt");
+        assert_eq!(
+            std::fs::read_to_string(&preserved).unwrap(),
+            "{ invalid json }"
+        );
+    }
+
+    #[test]
+    fn concurrent_updates_must_not_overwrite_each_other() {
+        // Two writers used to end up with the last one overwriting the change of
+        // the first: the lock was taken on an inode that the rename had replaced.
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("background.json");
+        let store = Arc::new(BackgroundStore::new(path));
+        store.register(create_test_entry("lost-update")).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|i| {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    // One writer records the exit code, the other one the exit signal.
+                    let update = if i == 0 {
+                        BackgroundUpdate {
+                            expected_state: Some(BackgroundState::Running),
+                            state: Some(BackgroundState::Failed),
+                            finished_at: None,
+                            exit_code: Some(Some(3)),
+                            exit_signal: None,
+                        }
+                    } else {
+                        BackgroundUpdate {
+                            expected_state: None,
+                            state: None,
+                            finished_at: None,
+                            exit_code: None,
+                            exit_signal: Some(Some(9)),
+                        }
+                    };
+                    barrier.wait();
+                    store.update("lost-update", update).unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let entry = store.get("lost-update").unwrap().unwrap();
+        assert_eq!(entry.state, BackgroundState::Failed);
+        assert_eq!(
+            entry.exit_code,
+            Some(3),
+            "the exit code of the first writer was lost"
+        );
+        assert_eq!(
+            entry.exit_signal,
+            Some(9),
+            "the update of the second writer was lost"
+        );
+    }
+
+    #[test]
+    fn should_never_overwrite_an_unreadable_database() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("background.json");
+        std::fs::write(&path, "{ invalid json }").unwrap();
+
+        let store = BackgroundStore::new(path.clone());
+        let updated = store
+            .update(
+                "some-id",
+                BackgroundUpdate {
+                    expected_state: None,
+                    state: Some(BackgroundState::Failed),
+                    finished_at: None,
+                    exit_code: None,
+                    exit_signal: None,
+                },
+            )
+            .unwrap();
+
+        // There is nothing to update; the unreadable content is preserved for
+        // inspection instead of being replaced by a database without the job.
+        assert!(!updated);
+        let preserved = tmp.path().join("background.json.corrupt");
+        assert_eq!(
+            std::fs::read_to_string(&preserved).unwrap(),
+            "{ invalid json }"
+        );
     }
 
     #[test]

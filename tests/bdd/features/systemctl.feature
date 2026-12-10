@@ -170,4 +170,5 @@ Feature: systemctl compatibility mode
     When I run "runr status runr-status-svc"
     Then the command output should contain "○ runr-status-svc.service"
     And the command output should contain "Active: inactive (dead)"
-    And the command output should contain "Loaded: loaded (runr managed; enabled)"
+    # Autostart=no: the status must not claim that the service is enabled.
+    And the command output should contain "Loaded: loaded (runr managed; disabled)"

@@ -7,6 +7,7 @@
 mod unit {
     mod calendar;
     mod cgroup;
+    mod feature_coverage;
     mod log_collector;
     mod repository;
     mod repository_contract;

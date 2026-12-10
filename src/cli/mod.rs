@@ -180,7 +180,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
         /// Filter by state (case-insensitive, can be specified multiple times)
-        #[arg(long = "state")]
+        #[arg(long = "state", value_delimiter = ',')]
         state: Vec<String>,
     },
     /// List timers
@@ -188,7 +188,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
         /// Filter by state (case-insensitive, can be specified multiple times)
-        #[arg(long = "state")]
+        #[arg(long = "state", value_delimiter = ',')]
         state: Vec<String>,
     },
     /// Show timer run history
@@ -202,7 +202,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
         /// Filter by state (case-insensitive, can be specified multiple times)
-        #[arg(long = "state")]
+        #[arg(long = "state", value_delimiter = ',')]
         state: Vec<String>,
     },
     /// List cgroup_procs_path configs
@@ -309,7 +309,11 @@ pub enum BackgroundCommand {
         #[arg(long = "cgroup-procs-path")]
         cgroup_procs_path: Option<String>,
         /// Time to wait for the process to exit after SIGTERM before sending SIGKILL (seconds)
-        #[arg(long = "kill-timeout", default_value = "90")]
+        #[arg(
+            long = "kill-timeout",
+            default_value = "90",
+            value_parser = clap::value_parser!(u64).range(1..=31_536_000)
+        )]
         kill_timeout_sec: u64,
         /// Machine-readable output
         #[arg(long, default_value_t = false)]
@@ -382,8 +386,8 @@ pub struct KillArgs {
     /// Signal: term|kill|int|hup
     #[arg(long, value_enum, default_value_t = KillSigCli::Term)]
     pub sig: KillSigCli,
-    /// Scope: main|group
-    #[arg(long, value_enum, default_value_t = KillScopeCli::Main)]
+    /// Scope for --sig kill: main (only the main process) or group (the whole process group)
+    #[arg(long, value_enum, default_value_t = KillScopeCli::Group)]
     pub scope: KillScopeCli,
 }
 

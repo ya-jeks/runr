@@ -1,9 +1,11 @@
+use chrono::TimeDelta;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tracing::{debug, error, instrument, trace, warn};
+use tracing::{debug, error, info, instrument, trace, warn};
 
 use crate::log_collector::prefix_sink::DynamicPrefixContext;
 
@@ -16,12 +18,15 @@ use anyhow::Result;
 use tokio::task::JoinHandle;
 
 use crate::common::cmdline::{expand_env_vars, parse_command_line};
-use crate::config::service::{KillMode, RestartPolicy, ServiceSection, parse_env_file};
+use crate::config::service::{
+    KillMode, RestartPolicy, ServiceSection, ServiceType, parse_env_file,
+};
 #[cfg(unix)]
 use crate::config::service::{resolve_group_to_gid, resolve_user_info};
 use crate::log_collector::LogConfig;
 use crate::log_collector::service::spawn_with_logging;
-use crate::orchestration::domain::ServiceState;
+use crate::orchestration::actors::core::ServiceActorCore;
+use crate::orchestration::domain::{ServiceEvent, ServiceState};
 use crate::orchestration::process::runner::{
     ChildHandle, ExitStatus, ProcessRunner, ProcessSignal, SpawnSpec, StdioMode,
 };
@@ -180,8 +185,11 @@ pub fn mk_spawn_spec(
         working_directory,
         env,
         new_process_group: true,
-        stdout: StdioMode::Piped,
-        stderr: StdioMode::Piped,
+        // Without a log sink nobody drains pipes: a child writing more than the pipe
+        // buffer (64 KiB on Linux) would block in write(2) forever. The logging
+        // layer switches to `Piped` itself when it attaches a collector.
+        stdout: StdioMode::Inherit,
+        stderr: StdioMode::Inherit,
         user,
         group,
         limit_nofile: service.limit_nofile,
@@ -447,6 +455,11 @@ pub struct RestartDecision {
 /// This is a pure function that encapsulates the restart logic used by both
 /// SimpleServiceActor and ForkingServiceActor.
 ///
+/// An *unknown* exit status (neither code nor signal known: the daemon was not a
+/// waitable child, or an adopted survivor died) proves neither a clean exit nor
+/// a crash. It is treated as a failure for `on-failure` (a disappeared daemon has
+/// to be brought back) and never triggers `halt`.
+///
 /// # Arguments
 /// * `policy` - The restart policy configured for the service
 /// * `status` - The exit status of the process
@@ -470,6 +483,8 @@ pub fn compute_restart_decision(
         };
     }
 
+    let unknown = status.is_unknown();
+
     match policy {
         RestartPolicy::No => {
             let is_failure = status.code != Some(0);
@@ -489,6 +504,13 @@ pub fn compute_restart_decision(
             halt_requested: false,
         },
         RestartPolicy::OnFailure => {
+            if unknown {
+                return RestartDecision {
+                    should_restart: true,
+                    new_state: ServiceState::Backoff,
+                    halt_requested: false,
+                };
+            }
             // systemd on-failure:
             // - exit code is non-zero
             // - terminated by signal (excluding SIGHUP, SIGINT, SIGTERM, SIGPIPE)
@@ -523,6 +545,14 @@ pub fn compute_restart_decision(
             }
         }
         RestartPolicy::Halt => {
+            if unknown {
+                // Tearing down the whole container must never be based on a guess.
+                return RestartDecision {
+                    should_restart: false,
+                    new_state: ServiceState::Failed,
+                    halt_requested: false,
+                };
+            }
             // Check if this is an actual crash (non-zero exit or killed by signal)
             let is_crash = status.code != Some(0) || status.signal.is_some();
             if is_crash {
@@ -542,6 +572,153 @@ pub fn compute_restart_decision(
             }
         }
     }
+}
+
+/// What to do when a service fails to start (ExecStartPre or ExecStart failure,
+/// spawn error, PID file timeout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartFailureAction {
+    /// Stay in `Failed` until a manual start or a config reload.
+    Failed,
+    /// Restart after `RestartSec`.
+    Restart,
+    /// `Restart=halt`: a critical service that cannot start needs a fresh node.
+    Halt,
+}
+
+/// Applies the restart policy to a failed start.
+///
+/// The restart policy of a `Type=oneshot` service is ignored: oneshots are never
+/// restarted automatically, they end up in `Failed`.
+pub fn start_failure_action(policy: &RestartPolicy, is_oneshot: bool) -> StartFailureAction {
+    if is_oneshot {
+        return StartFailureAction::Failed;
+    }
+    match policy {
+        RestartPolicy::No => StartFailureAction::Failed,
+        RestartPolicy::Always | RestartPolicy::OnFailure => StartFailureAction::Restart,
+        RestartPolicy::Halt => StartFailureAction::Halt,
+    }
+}
+
+/// Timer that wakes the actor loop when a delayed automatic restart is due.
+///
+/// The restart is a branch of the actor's `select!` loop, so commands (Stop,
+/// Shutdown, ...) keep being processed while the service waits in `Backoff`.
+pub type RestartTimer = Option<Pin<Box<tokio::time::Sleep>>>;
+
+/// Moves the service to `Backoff` and schedules an automatic restart after `RestartSec`.
+pub fn schedule_restart(core: &mut ServiceActorCore, timer: &mut RestartTimer, reason: &str) {
+    let after = core.restart_sec;
+    core.restarts = core.restarts.saturating_add(1);
+    core.next_restart_at =
+        Some(core.time.now_utc() + TimeDelta::milliseconds(after.as_millis() as i64));
+    core.publish_state(ServiceState::Backoff);
+    let _ = core.event_tx.try_send(ServiceEvent::RestartScheduled {
+        name: core.name.clone(),
+        after_ms: after.as_millis() as u64,
+    });
+    *timer = Some(Box::pin(tokio::time::sleep(after)));
+    info!(
+        service = %core.name,
+        restarts = core.restarts,
+        after = ?after,
+        policy = ?core.restart_policy,
+        reason,
+        "restart scheduled"
+    );
+}
+
+/// Cancels a pending automatic restart, if any. Returns whether one was pending.
+pub fn cancel_restart(core: &mut ServiceActorCore, timer: &mut RestartTimer) -> bool {
+    let was_pending = timer.take().is_some();
+    core.next_restart_at = None;
+    was_pending
+}
+
+/// Publishes a failed start and applies the restart policy to it.
+pub async fn apply_start_failure(
+    core: &mut ServiceActorCore,
+    timer: &mut RestartTimer,
+    error: String,
+) {
+    let is_oneshot = matches!(core.service.r#type, ServiceType::Oneshot);
+    error!(service = %core.name, error = %error, "start failed");
+    let _ = core
+        .event_tx
+        .send(ServiceEvent::Failed {
+            name: core.name.clone(),
+            error,
+        })
+        .await;
+    match start_failure_action(&core.restart_policy, is_oneshot) {
+        StartFailureAction::Failed => core.publish_state(ServiceState::Failed),
+        StartFailureAction::Restart => schedule_restart(core, timer, "start failed"),
+        StartFailureAction::Halt => {
+            core.publish_state(ServiceState::Failed);
+            let _ = core
+                .event_tx
+                .send(ServiceEvent::HaltRequested {
+                    name: core.name.clone(),
+                    status: ExitStatus {
+                        code: Some(1),
+                        signal: None,
+                    },
+                })
+                .await;
+        }
+    }
+}
+
+/// Whether at least one process still belongs to process group `pgid`.
+/// `kill(-pgid, 0)` answers `ESRCH` once the group is empty.
+#[cfg(unix)]
+pub fn group_has_members(pgid: i32) -> bool {
+    // SAFETY: signal 0 only checks for existence and permissions.
+    let result = unsafe { libc::kill(-pgid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Waits (at most `budget`) until no process is left in process group `pgid`.
+///
+/// Used after the main process has already exited during a stop: the rest of the
+/// group (workers started by a wrapper, helper processes) may still be shutting
+/// down gracefully and must not be SIGKILLed the moment the main process is gone.
+/// Returns `true` when the group is empty.
+pub async fn wait_for_group_exit(pgid: i32, budget: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        if !group_has_members(pgid) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Sends `sig` to process group `pgid` and to the descendants of `leader_pid`
+/// that left the group (see `signal_group_escapees`).
+pub fn signal_process_group(pgid: i32, leader_pid: i32, sig: i32) {
+    // SAFETY: kill(2) only delivers a signal; a negative pid addresses the group.
+    unsafe {
+        libc::kill(-pgid, sig);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let escapees = crate::common::proc::signal_group_escapees(
+            leader_pid,
+            pgid,
+            sig,
+            crate::common::env::get_proc_root(),
+        );
+        if !escapees.is_empty() {
+            info!(pgid, pids = ?escapees, sig, "signalled processes that left the process group");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = leader_pid;
 }
 
 /// Read PID from a PID file.
@@ -594,6 +771,83 @@ pub fn read_pid_file(path: &Path) -> Result<Option<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unknown() -> ExitStatus {
+        ExitStatus {
+            code: None,
+            signal: None,
+        }
+    }
+
+    #[test]
+    fn unknown_exit_status_restarts_under_on_failure_but_never_halts() {
+        // A disappeared daemon has to be brought back.
+        let d = compute_restart_decision(&RestartPolicy::OnFailure, &unknown(), false);
+        assert!(d.should_restart);
+        assert!(!d.halt_requested);
+
+        // Taking the container down must not be based on a guess.
+        let d = compute_restart_decision(&RestartPolicy::Halt, &unknown(), false);
+        assert!(!d.should_restart);
+        assert!(!d.halt_requested);
+        assert_eq!(d.new_state, ServiceState::Failed);
+
+        // Known statuses keep their meaning.
+        let d = compute_restart_decision(
+            &RestartPolicy::OnFailure,
+            &ExitStatus {
+                code: Some(0),
+                signal: None,
+            },
+            false,
+        );
+        assert!(!d.should_restart);
+        assert_eq!(d.new_state, ServiceState::Stopped);
+        let d = compute_restart_decision(
+            &RestartPolicy::Halt,
+            &ExitStatus {
+                code: Some(1),
+                signal: None,
+            },
+            false,
+        );
+        assert!(d.halt_requested);
+    }
+
+    #[test]
+    fn oneshot_never_restarts_on_start_failure() {
+        for policy in [
+            RestartPolicy::No,
+            RestartPolicy::Always,
+            RestartPolicy::OnFailure,
+            RestartPolicy::Halt,
+        ] {
+            assert_eq!(
+                start_failure_action(&policy, true),
+                StartFailureAction::Failed
+            );
+        }
+    }
+
+    #[test]
+    fn start_failure_follows_restart_policy() {
+        assert_eq!(
+            start_failure_action(&RestartPolicy::No, false),
+            StartFailureAction::Failed
+        );
+        assert_eq!(
+            start_failure_action(&RestartPolicy::Always, false),
+            StartFailureAction::Restart
+        );
+        assert_eq!(
+            start_failure_action(&RestartPolicy::OnFailure, false),
+            StartFailureAction::Restart
+        );
+        assert_eq!(
+            start_failure_action(&RestartPolicy::Halt, false),
+            StartFailureAction::Halt
+        );
+    }
 
     #[test]
     fn should_return_none_when_pid_file_not_exists() {

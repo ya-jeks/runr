@@ -33,6 +33,10 @@ pub struct ServiceStatus {
     pub last_known_pid: Option<i32>,
     pub restarts: u64,
 
+    /// Time the service may take to stop (`TimeoutStopSec`): used to derive the
+    /// supervisor's shutdown budget so that slow services are not cut off.
+    pub stop_timeout: Duration,
+
     /// When the current state was entered.
     pub last_state_change_at: DateTime<Utc>,
     /// When the service started running (if in Running state).

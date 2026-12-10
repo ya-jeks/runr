@@ -22,6 +22,7 @@ use crate::http::dto::{
     ActionAck, ApiError, ApiResult, BackgroundServiceResponse, BackgroundServiceStatus,
     RunBackgroundRequest,
 };
+use crate::log_collector::error_throttle::ErrorThrottle;
 use crate::orchestration::actors::common::{is_process_alive, signal_process};
 use crate::orchestration::process::runner::{ProcessRunner, SpawnSpec, StdioMode};
 use crate::orchestration::time::TimeProvider;
@@ -31,6 +32,22 @@ use crate::repository::background_store::{
 
 /// Default log directory for background services
 const BACKGROUND_LOG_DIR: &str = "/var/log/runr/background";
+
+/// Seconds between SIGTERM and SIGKILL when nothing is configured.
+const DEFAULT_KILL_TIMEOUT_SECS: u64 = 90;
+/// Upper bound for `kill_timeout_sec`. `Instant + Duration` overflows (and panics)
+/// for huge values; with `panic = "abort"` that used to take the whole container down.
+const MAX_KILL_TIMEOUT_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Kill timeout of a background service, clamped to a safe range.
+fn kill_timeout_of(entry: &BackgroundEntry) -> Duration {
+    Duration::from_secs(
+        entry
+            .kill_timeout_sec
+            .unwrap_or(DEFAULT_KILL_TIMEOUT_SECS)
+            .clamp(1, MAX_KILL_TIMEOUT_SECS),
+    )
+}
 
 /// Entry for a service that is currently starting (in-memory only)
 #[derive(Debug, Clone)]
@@ -477,7 +494,7 @@ impl BackgroundController {
         info!(id = %id, pid = entry.pid, "stopping background service");
 
         let pid = entry.pid;
-        let kill_timeout = Duration::from_secs(entry.kill_timeout_sec.unwrap_or(90));
+        let kill_timeout = kill_timeout_of(&entry);
         let store = Arc::clone(&self.store);
         let time = Arc::clone(&self.time);
         let id_task = id.to_string();
@@ -516,11 +533,13 @@ impl BackgroundController {
                 tokio::time::sleep(poll_interval).await;
             }
 
-            // Final state update if it hasn't been updated by the exit monitor task
-            // (the exit monitor task might have already updated it to Exited/Failed)
+            // Final state update, only if the exit monitor task has not recorded
+            // the real outcome meanwhile: a job that handled SIGTERM and exited 0
+            // is `Exited`, not `Failed` with exit code 0.
             let _ = store.update(
                 &id_task,
                 BackgroundUpdate {
+                    expected_state: Some(BackgroundState::Running),
                     state: Some(BackgroundState::Failed),
                     finished_at: Some(time.now_utc()),
                     exit_signal: Some(Some(if exited { libc::SIGTERM } else { libc::SIGKILL })),
@@ -615,7 +634,7 @@ impl BackgroundController {
         }
 
         // Sort by created_at (oldest first)
-        result.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        result.sort_by_key(|a| a.created_at);
 
         Ok(result)
     }
@@ -695,62 +714,190 @@ impl BackgroundController {
     }
 }
 
-/// Collect stdout and stderr to a log file
+/// Copies the job's stdout and stderr into `log_path` as raw bytes.
+///
+/// Deliberately not line- or UTF-8-based: a job may emit arbitrary bytes, and a
+/// reader that gives up would make the job's next write fail with EPIPE/SIGPIPE.
 async fn collect_logs_to_file(
     stdout: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
     stderr: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
     log_path: &Path,
 ) -> Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    // Merge stdout and stderr into single stream
     let mut handles = Vec::new();
-
-    if let Some(stdout) = stdout {
+    for stream in [stdout, stderr].into_iter().flatten() {
         let log_path = log_path.to_path_buf();
         handles.push(tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            let file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .await?;
-            let mut writer = tokio::io::BufWriter::new(file);
-
-            while reader.read_line(&mut line).await? > 0 {
-                writer.write_all(line.as_bytes()).await?;
-                writer.flush().await?;
-                line.clear();
+            if let Err(e) = copy_stream_to_file(stream, &log_path).await {
+                error!(path = %log_path.display(), error = %e, "failed to collect logs of a background service");
             }
-            Ok::<_, anyhow::Error>(())
         }));
     }
-
-    if let Some(stderr) = stderr {
-        let log_path = log_path.to_path_buf();
-        handles.push(tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
-            let file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .await?;
-            let mut writer = tokio::io::BufWriter::new(file);
-
-            while reader.read_line(&mut line).await? > 0 {
-                writer.write_all(line.as_bytes()).await?;
-                writer.flush().await?;
-                line.clear();
-            }
-            Ok::<_, anyhow::Error>(())
-        }));
-    }
-
     for handle in handles {
         let _ = handle.await;
     }
-
     Ok(())
+}
+
+/// Size of the copy buffer for one stream.
+const LOG_COPY_BUFFER_SIZE: usize = 16 * 1024;
+
+async fn copy_stream_to_file(
+    mut stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    log_path: &Path,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut file = match tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .await
+    {
+        Ok(file) => Some(file),
+        Err(e) => {
+            error!(path = %log_path.display(), error = %e, "cannot open the log of a background service; its output is discarded");
+            None
+        }
+    };
+    let mut throttle = ErrorThrottle::new(Duration::from_secs(5));
+    let mut buf = vec![0u8; LOG_COPY_BUFFER_SIZE];
+
+    // Keep draining the stream even when the log cannot be written (disk full):
+    // a reader that stops would block the job itself once the pipe fills up.
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let write_failed = match file.as_mut() {
+            Some(file) => match file.write_all(&buf[..n]).await {
+                Ok(()) => false,
+                Err(e) => {
+                    throttle.record_dropped(n as u64);
+                    if throttle.should_log() {
+                        error!(
+                            path = %log_path.display(),
+                            error = %e,
+                            dropped_bytes = throttle.take_dropped(),
+                            "cannot write the log of a background service; discarding output (throttled)"
+                        );
+                    }
+                    true
+                }
+            },
+            None => false,
+        };
+        // `tokio::fs::File` returns from `write_all` before write(2) has
+        // happened: wait for it, so that the output is in the file before the
+        // job's exit is reported (`systemd-run --wait` prints it right then).
+        let flush_failed = match file.as_mut() {
+            Some(file) => file.flush().await.is_err(),
+            None => false,
+        };
+        if write_failed || flush_failed {
+            file = None;
+        }
+    }
+    if let Some(file) = file.as_mut() {
+        let _ = file.flush().await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    fn entry_with_kill_timeout(kill_timeout_sec: Option<u64>) -> BackgroundEntry {
+        BackgroundEntry {
+            id: "test".to_string(),
+            pid: 1234,
+            cmdline: "sleep".to_string(),
+            exec: vec!["sleep".to_string()],
+            user: None,
+            group: None,
+            env: vec![],
+            cwd: None,
+            cgroup_procs_path: None,
+            kill_timeout_sec,
+            state: BackgroundState::Running,
+            created_at: chrono::Utc::now(),
+            finished_at: None,
+            exit_code: None,
+            exit_signal: None,
+        }
+    }
+
+    #[test]
+    fn kill_timeout_is_clamped_to_a_range_that_cannot_overflow() {
+        assert_eq!(
+            kill_timeout_of(&entry_with_kill_timeout(None)),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            kill_timeout_of(&entry_with_kill_timeout(Some(0))),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            kill_timeout_of(&entry_with_kill_timeout(Some(600))),
+            Duration::from_secs(600)
+        );
+        // `Instant::now() + Duration::from_secs(u64::MAX)` panics with an overflow.
+        let huge = kill_timeout_of(&entry_with_kill_timeout(Some(u64::MAX)));
+        let _deadline = tokio::time::Instant::now() + huge;
+        assert!(huge <= Duration::from_secs(MAX_KILL_TIMEOUT_SECS));
+    }
+
+    #[tokio::test]
+    async fn log_collection_keeps_non_utf8_output_and_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("job.log");
+        let (reader, mut writer) = tokio::io::duplex(64);
+        let target = log_path.clone();
+        let copy =
+            tokio::spawn(async move { copy_stream_to_file(Box::new(reader), &target).await });
+
+        // A line decoder would fail on the first invalid byte and drop the reader.
+        writer.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
+        writer
+            .write_all(b"after the invalid bytes\n")
+            .await
+            .unwrap();
+        drop(writer);
+
+        tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("log collection must finish")
+            .unwrap()
+            .unwrap();
+
+        let mut expected = vec![0xff, 0xfe, b'\n'];
+        expected.extend_from_slice(b"after the invalid bytes\n");
+        assert_eq!(std::fs::read(&log_path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn log_collection_keeps_draining_when_the_log_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        // The log path is a directory: it can never be opened for writing.
+        let log_path = dir.path().to_path_buf();
+        let (reader, mut writer) = tokio::io::duplex(16);
+        let copy =
+            tokio::spawn(async move { copy_stream_to_file(Box::new(reader), &log_path).await });
+
+        // Much more than the pipe buffer: a reader that stopped here would block
+        // the job forever.
+        let chunk = [b'x'; 4096];
+        for _ in 0..8 {
+            writer.write_all(&chunk).await.unwrap();
+        }
+        drop(writer);
+
+        tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("the reader must keep draining the pipe")
+            .unwrap()
+            .unwrap();
+    }
 }

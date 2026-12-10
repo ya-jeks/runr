@@ -75,6 +75,9 @@ impl Cgroup {
                     }
                     _ => return Err(ParseError::UnknownSection(name.to_string())),
                 },
+                IniLine::NotAnAssignment(line) => {
+                    return Err(ParseError::NotAnAssignment(line.to_string()));
+                }
                 IniLine::KeyValue(k, v) => (k, v),
             };
 
@@ -145,6 +148,16 @@ mod tests {
 
     fn parse_ok(s: &str) -> Cgroup {
         Cgroup::parse_from_str(s).expect("should parse")
+    }
+
+    #[test]
+    fn should_reject_a_line_without_an_equal_sign() {
+        // Such a line used to be ignored: a typo in the key went unnoticed and
+        // the default value stayed in effect.
+        let err = Cgroup::parse_from_str("[Cgroup]\nPath /sys/fs/cgroup/infra\n").unwrap_err();
+        assert!(
+            matches!(err, ParseError::NotAnAssignment(line) if line == "Path /sys/fs/cgroup/infra")
+        );
     }
 
     #[test]

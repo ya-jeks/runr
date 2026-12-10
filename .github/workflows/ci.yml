@@ -17,6 +17,7 @@ env:
 jobs:
   test-lint:
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -25,8 +26,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: lint
-      - run: cargo clippy --fix --allow-dirty -- --deny warnings
-      - run: cargo test --lib
+      # No `--fix` in CI: auto-fixable lints would pass silently.
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # `--lib` alone skips the actor and runner tests in tests/unit/**.
+      - run: cargo test --locked --lib --test unit
 
   test-bdd:
     runs-on: ubuntu-22.04
@@ -37,12 +40,16 @@ jobs:
           - name: timers
             filter: on-startup-sec,on-unit-inactive,timer
           - name: services
-            filter: forking,restart,issue_restart,kill-mode,do-kill,exec-,timeout-start
+            # adopt-survivors was not covered by any filter before.
+            filter: forking,restart,issue_restart,kill-mode,do-kill,exec-,timeout-start,adopt-
           - name: config
-            filter: service-,bootstrap,cgroup,runr-,reload,hot-reload,max-rss,working-dir,user-home,autostart-,proc,full-log,log-collector,syslog
+            # Every feature file has to start with one of the prefixes of the
+            # matrix, or no job runs it (checked by tests/unit/feature_coverage.rs).
+            filter: service-,bootstrap,cgroup,runr-,reload,hot-reload,max-rss,working-dir,user-home,autostart-,proc,full-log,log-collector,syslog,enable-disable,unit-file-syntax
           - name: cli
             filter: cli,systemctl,systemd_run,journalctl,background
     name: test-bdd-${{ matrix.name }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

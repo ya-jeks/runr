@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::units::UnitName;
-use crate::repository::TimerRuntimeState;
+use crate::repository::{TimerRunOutcome, TimerRuntimeState};
 
 /// Timer status information
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +33,11 @@ pub struct TimerRunRecordDto {
     pub timer_name: UnitName,
     pub service_name: UnitName,
     pub fired_at: DateTime<Utc>,
+    /// No error occurred: the service was started, or the start was skipped.
     pub success: bool,
     pub error: Option<String>,
+    /// `started`, `skipped` (the service was still running) or `failed`.
+    /// Missing in the answer of an older supervisor.
+    #[serde(default)]
+    pub outcome: Option<TimerRunOutcome>,
 }
