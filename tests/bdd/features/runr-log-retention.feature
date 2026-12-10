@@ -18,7 +18,9 @@ Feature: Log retention only removes files created by runr
     And I add a service file "retention.service" with:
       """
       [Service]
-      ExecStart=/bin/sh -c "yes 'line of service output padding padding padding' | head -n 400; sleep 120"
+      # A 200-byte line every 20 ms: one rotation per ten lines, however the
+      # output is read. (A burst that was read in two chunks was rotated once.)
+      ExecStart=/bin/sh -c "for i in $(seq 1 60); do echo 'line of service output padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding '; sleep 0.02; done; sleep 120"
       Restart=no
 
       [Log]
@@ -31,7 +33,7 @@ Feature: Log retention only removes files created by runr
     Then the file "/tmp/runr-retention/postgresql-2026-12-01.log" should contain "postgresql own log"
     And the file "/tmp/runr-retention/wal-g-backup.log.gz" should contain "backup tool log"
     # current.log, the two rotated files of runr and the two foreign files.
-    And the directory "/tmp/runr-retention" should contain at least 5 files with wait 5 seconds
+    And the directory "/tmp/runr-retention" should contain at least 5 files with wait 8 seconds
     And the service "retention" status should be "Running"
 
   Scenario: Two rotations in the same second keep separate archives
@@ -40,7 +42,8 @@ Feature: Log retention only removes files created by runr
     And I add a service file "retention-noloss.service" with:
       """
       [Service]
-      ExecStart=/bin/sh -c "yes 'retention-noloss-line' | head -n 1000; sleep 120"
+      # More than a pipe holds (64 KiB), so that it is written in several goes.
+      ExecStart=/bin/sh -c "yes 'retention-noloss-line' | head -n 20000; sleep 120"
       Restart=no
 
       [Log]
