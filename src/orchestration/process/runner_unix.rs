@@ -129,6 +129,18 @@ impl ReaperRegistry {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Runs `spawn` with the reaper kept off until it has returned.
+    ///
+    /// A child whose program cannot be run exits at once, and the spawn call
+    /// itself waits for it. Collected by the reaper in between, that wait fails
+    /// in the standard library, with a panic: the task that started the process
+    /// died, the service never learned that the start had failed and stayed in
+    /// `Starting` for good.
+    pub(crate) fn spawn_undisturbed<T>(&self, spawn: impl FnOnce() -> T) -> T {
+        let _spawning = self.lock();
+        spawn()
+    }
+
     /// Announces that the exit status of `pid` will be requested later.
     pub fn register(&self, pid: i32) {
         self.lock().owned.insert(pid);
@@ -647,28 +659,30 @@ impl ProcessRunner for RealProcessRunner {
             "attempting to spawn process"
         );
 
-        let child = cmd.spawn().map_err(|e| {
-            // Log detailed error with all parameters for debugging
-            error!(
-                command = %command,
-                argv = ?spec.argv,
-                cwd = ?spec.working_directory,
-                uid = ?spec.user,
-                gid = ?spec.group,
-                nice = ?spec.nice,
-                nofile = ?spec.limit_nofile,
-                new_pgid = spec.new_process_group,
-                detached = spec.detached,
-                caps = ?spec.capability_bounding_set,
-                cgroup = ?spec.cgroup_pids_file,
-                error = %e,
-                "spawn failed"
-            );
-            ProcessError::SpawnFailed {
-                command: command.clone(),
-                source: e,
-            }
-        })?;
+        let child = GLOBAL_REAPER
+            .spawn_undisturbed(|| cmd.spawn())
+            .map_err(|e| {
+                // Log detailed error with all parameters for debugging
+                error!(
+                    command = %command,
+                    argv = ?spec.argv,
+                    cwd = ?spec.working_directory,
+                    uid = ?spec.user,
+                    gid = ?spec.group,
+                    nice = ?spec.nice,
+                    nofile = ?spec.limit_nofile,
+                    new_pgid = spec.new_process_group,
+                    detached = spec.detached,
+                    caps = ?spec.capability_bounding_set,
+                    cgroup = ?spec.cgroup_pids_file,
+                    error = %e,
+                    "spawn failed"
+                );
+                ProcessError::SpawnFailed {
+                    command: command.clone(),
+                    source: e,
+                }
+            })?;
         let pid_u32 = child.id().ok_or_else(|| ProcessError::SpawnFailed {
             command: command.clone(),
             source: io::Error::other("child id is none"),
@@ -843,5 +857,63 @@ mod reaper_tests {
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn the_reaper_stays_off_while_a_process_is_started() {
+        let registry = ReaperRegistry::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        registry.spawn_undisturbed(|| {
+            // Another thread out to reap has to wait now.
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    tx.send(registry.state.try_lock().is_err()).unwrap();
+                });
+                assert!(
+                    rx.recv().unwrap(),
+                    "the reaper got through while a process was being started"
+                );
+            });
+        });
+        // ... and is let in again afterwards.
+        assert!(registry.state.try_lock().is_ok());
+    }
+
+    /// Proves the end to end that a start which fails at once is not disturbed
+    /// by the zombie reaper: it used to end in a panic of the standard library
+    /// (`wait() should either return Ok or panic`) and left the service in
+    /// `Starting` for good.
+    ///
+    /// Run in isolation: `cargo test --lib -- --ignored a_failed_start_survives`
+    ///
+    /// Ignored by default: its reaper runs in a tight loop and collects the
+    /// children of whichever children happen to exit in this process meanwhile.
+    #[ignore]
+    #[tokio::test]
+    async fn a_failed_start_survives_a_reaper_running_concurrently() {
+        let runner = std::sync::Arc::new(RealProcessRunner::new());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (r, s) = (runner.clone(), stop.clone());
+        let hammer = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !s.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = r.reap_zombies();
+                n += 1;
+            }
+            n
+        });
+        for _ in 0..400 {
+            let err = runner
+                .spawn(spec_of(&["/non/existent/binary"]))
+                .err()
+                .expect("spawn must fail");
+            assert!(matches!(
+                err.downcast_ref::<ProcessError>(),
+                Some(ProcessError::SpawnFailed { .. })
+            ));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let reaps = hammer.join().expect("the reaper thread");
+        assert!(reaps > 0, "the reaper did not run once");
     }
 }
