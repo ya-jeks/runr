@@ -18,7 +18,11 @@ Critical:
   archive.
 - Exit statuses are no longer lost when the zombie reaper collects a child before
   its owner waits for it. This caused wrong restart decisions, `Failed` instead of
-  `Stopped` after a clean exit and a false success of `systemd-run --wait`.
+  `Stopped` after a clean exit and a false success of `systemd-run --wait`. A start
+  that failed at once (a program that does not exist) could end in a panic of the
+  task that started the process: the service never learned that the start had
+  failed and stayed in `Starting` for good. The reaper now keeps off while a
+  process is being started.
 - Services without a `[Log]` section, and `Exec*` hooks, no longer block when they
   write more than the pipe buffer to stdout or stderr.
 
@@ -102,6 +106,9 @@ Other:
 - Finished actions and the CPU samples of processes were kept forever. A
   finished action is forgotten after an hour (10 000 at most), a CPU sample
   after a minute.
+- `FileCount=` kept one archive less than configured. While an archive was being
+  compressed its `.log` and `.log.gz` existed at the same time, the retention
+  counted it twice and removed one archive too many on every rotation.
 - A log sink returned from a write before the write had happened. The last lines
   of a service are in the log file before its exit is processed.
 

@@ -47,8 +47,18 @@ async fn when_write_proc_file(world: &mut SupervisorWorld, content: String, path
 }
 
 async fn write_proc_file_impl(world: &mut SupervisorWorld, content: String, path: String) {
-    let tester = world.get_tester().await;
+    let mut content = content;
     let mut actual_path = path;
+    // `{name}` stands for a PID that was saved before
+    // (`I save the PID from artifact ... as name`), in the path and in the content.
+    for (key, value) in &world.saved_pids {
+        let placeholder = format!("{{{key}}}");
+        let value = value.to_string();
+        actual_path = actual_path.replace(&placeholder, &value);
+        content = content.replace(&placeholder, &value);
+    }
+
+    let tester = world.get_tester().await;
     if actual_path.contains("{pid}") {
         // Find a running service to get its PID
         let client = tester.get_client();
