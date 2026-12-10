@@ -41,11 +41,16 @@ Feature: systemctl compatibility mode
       """
     And I trigger a units refresh
     Then the service "start-stop-svc" should be listed
+    # `start` and `stop` return once the command is handed to the service; the
+    # state follows a moment later. `status` right after them used to show
+    # `deactivating (stop)` now and then.
     When I run systemctl command "start start-stop-svc"
-    And I run systemctl command "status start-stop-svc"
+    Then the service "start-stop-svc" status should be "Running"
+    When I run systemctl command "status start-stop-svc"
     Then the command output should contain "Active: active (running)"
     When I run systemctl command "stop start-stop-svc"
-    And I run systemctl command "status start-stop-svc"
+    Then the service "start-stop-svc" status should be "Stopped"
+    When I run systemctl command "status start-stop-svc"
     Then the command output should contain "Active: inactive (dead)"
 
   @systemctl
